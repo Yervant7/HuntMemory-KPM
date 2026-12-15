@@ -25,6 +25,7 @@
 #include <security/selinux/include/security.h>
 #include <predata.h>
 #include <linux/slab.h>
+#include <avc_compat.h>
 
 extern void kp_debug_write(const char *fmt, ...);
 
@@ -65,7 +66,7 @@ int set_all_allow_sctx(const char *sctx)
         strncpy(all_allow_sctx, sctx, sizeof(all_allow_sctx) - 1);
         all_allow_sctx[sizeof(all_allow_sctx) - 1] = '\0';
         dsb(ish);
-        logkfd("set configured SELinux context: rc=%d\n", rc);
+        logkfd("set all allow sconetxt: %s, sid: %d\n", all_allow_sctx, all_allow_sid);
     }
     return rc;
 }
@@ -73,6 +74,7 @@ int set_all_allow_sctx(const char *sctx)
 int commit_kernel_su()
 {
     struct cred *new = prepare_kernel_cred(0);
+    if (!new) return -ENOMEM;
     set_security_override(new, all_allow_sid);
     return commit_creds(new);
 }
@@ -91,10 +93,16 @@ int commit_common_su(uid_t to_uid, const char *sctx)
         goto out;
     }
 
+    struct cred *new = prepare_creds();
+    if (!new) {
+        rc = -ENOMEM;
+        goto out;
+    }
+
     struct thread_info *thi = current_thread_info();
     thi->flags &= ~(_TIF_SECCOMP);
 
-    if (task_struct_offset.comm_offset > 0) {
+    if (task_struct_offset.seccomp_offset > 0) {
         struct seccomp *seccomp = (struct seccomp *)((uintptr_t)task + task_struct_offset.seccomp_offset);
         seccomp->mode = SECCOMP_MODE_DISABLED;
         // only be called when the task is exiting, so no barriers
@@ -103,11 +111,10 @@ int commit_common_su(uid_t to_uid, const char *sctx)
     }
 
     ext->sel_allow = 1;
-    struct cred *new = prepare_creds();
     su_cred(new, to_uid);
 
     struct group_info *group_info = groups_alloc(0);
-    set_groups(new, group_info);
+    if (group_info) set_groups(new, group_info);
 
     if (sctx && sctx[0]) {
         ext->sel_allow = !!set_security_override_from_ctx(new, sctx);
@@ -115,8 +122,8 @@ int commit_common_su(uid_t to_uid, const char *sctx)
     commit_creds(new);
 
 out:
-    logkfi("pid: %d, tgid: %d, to_uid: %d, rc: %d\n", ext ? ext->pid : -1, ext ? ext->tgid : -1,
-           to_uid, rc);
+    logkfi("pid: %d, tgid: %d, to_uid: %d, sctx: %s, via_hook: %d\n", ext ? ext->pid : -1, ext ? ext->tgid : -1,
+           to_uid, sctx, ext ? ext->sel_allow : 0);
     return rc;
 }
 
@@ -150,7 +157,7 @@ int task_su(pid_t pid, uid_t to_uid, const char *sctx)
     struct thread_info *thi = get_task_thread_info(task);
     thi->flags &= ~(_TIF_SECCOMP);
 
-    if (task_struct_offset.comm_offset > 0) {
+    if (task_struct_offset.seccomp_offset > 0) {
         struct seccomp *seccomp = (struct seccomp *)((uintptr_t)task + task_struct_offset.seccomp_offset);
         seccomp->mode = SECCOMP_MODE_DISABLED;
         // only be called when the task is exiting, so no barriers
@@ -169,7 +176,8 @@ int task_su(pid_t pid, uid_t to_uid, const char *sctx)
     }
     ext->priv_sel_allow = !scontext_changed;
 
-    logkfi("pid: %d, tgid: %d, to_uid: %d, rc: %d\n", ext->pid, ext->tgid, to_uid, rc);
+    logkfi("pid: %d, tgid: %d, to_uid: %d, sctx: %s, via_hook: %d\n", ext->pid, ext->tgid, to_uid, sctx,
+           ext->priv_sel_allow);
 out:
     return rc;
 }
@@ -199,10 +207,7 @@ static int avc_denied_replace(struct selinux_state *_state, void *_ssid, void *_
     return rc;
 
 allow:
-    struct av_decision *avd = (struct av_decision *)_avd;
-    if ((uint64_t)_state <= 0xffffffffL) {
-        avd = (struct av_decision *)_flags;
-    }
+    struct av_decision *avd = (struct av_decision *)kp_avc_denied_avd(_state, _flags, _avd);
     avd->allowed = 0xffffffff;
     avd->auditallow = 0;
     avd->auditdeny = 0;

@@ -27,6 +27,11 @@ It provides direct process memory read, write, virtual-to-physical (`V2P`) trans
   - ARM64 **Tagged Pointer (`TBI0`)** unwrapping gated by `TCR_EL1.TBI0`.
   - **Page-Table Region Enumeration (`HMKPM_MAGIC_ENUM_REGIONS`)**: iteratively walks `PGD→PUD→PMD→PTE` with zero VMA/Maple Tree dependency across `4.14–6.12`, coalescing contiguous resident spans with matching `R/W/X` permissions, supporting `WRITABLE_ONLY` / `EXEC_ONLY` filters and lossless cursor pagination.
 
+- **Optional BTF-Gated VMA / Maple Tree Enumeration (`src/vma.c`)**:
+  - **Named VMA Enumeration (`HMKPM_MAGIC_ENUM_VMAS`)**: optional Layer 2 enumeration gated by KernelPatch BTF, active `mmap_read_lock(mm)`, and `find_vma`/`d_path` resolution across RB-tree (`4.14–6.0`) and Maple Tree (`6.1–6.12`) kernels.
+  - Returns exact VMA bounds (`start_va`, `end_va`), file backing offset (`vm_pgoff << page_shift`), VMA flags (`READ`, `WRITE`, `EXEC`, `SHARED`, `FILE_BACKED`, `ANON_NAMED`, `SPECIAL`, `NAME_TRUNCATED`), and resolved paths (`d_path()`), `[heap]`/`[stack]`, or BTF-type-verified `[anon:<name>]`.
+  - Supports `WRITABLE_ONLY`, `EXEC_ONLY`, `FILE_ONLY`, and `ANON_ONLY` filters with lossless cursor pagination (`next_va`), flushing chunks strictly outside `mmap_read_lock`.
+
 - **Single, Coalesced Batch, V2P & Pointer Chain I/O (`src/io.c`)**:
   - **Single I/O**: read/write transfers up to **64 MB** per syscall using a stack-bounded 1024-byte bounce buffer and `copy_from_kernel_nofault` / `copy_to_kernel_nofault`.
   - **Batch I/O**: multi-address read/write transfers up to **65,536 entries** and **128 MB** per syscall, processed in chunks of 32 entries with a coalesced fast-path (1-entry page/block translation cache) for contiguous small `READ_BATCH` entries.
@@ -43,9 +48,9 @@ It provides direct process memory read, write, virtual-to-physical (`V2P`) trans
   - **Default Early-Stop Contract**: stops immediately once `max_matches` results are collected (`flags == 0`, when `max_matches > 0`), or counts all matches across every range when `HMKPM_SCAN_FLAG_COUNT_ALL` is set.
 
 - **`/proc` fsnotify Event Filter (`src/fsnotify_filter.c`)**:
-  - On kernels `>= 5.10.0`, registers an `fsnotify` callback to filter events for `PROC_SUPER_MAGIC` (`0x9fa0`) inodes.
-  - Dynamically resolves `inode.i_sb` and `super_block.s_magic` offsets via KernelPatch BTF when available (with GKI fallback) and uses `copy_from_kernel_nofault` for every dereference.
-  - Supports runtime scoping via `KPM_CTL0`: `global` (all processes), `off` (disabled), or `pids` (caller-TGID allowlist up to 8 entries via `task_struct_offset.tgid_offset`).
+  - On kernels `>= 5.10.0`, registers an `fsnotify` callback to filter events for `PROC_SUPER_MAGIC` (`0x9fa0`) inodes, starting in `off` mode at module load (explicit opt-in).
+  - Dynamically resolves `inode.i_sb`, `super_block.s_magic`, `task_struct.cred`, and `cred.uid` offsets via KernelPatch offset structs and BTF (with GKI fallback for inode/super_block) and uses `copy_from_kernel_nofault` for every dereference.
+  - Supports runtime scoping via both `KPM_CTL0` and `__NR_getresuid` (`HMKPM_MAGIC_FSNOTIFY_CTL`): `off` (disabled), `global` (all processes), or `uids` (caller-UID allowlist up to 16 entries, supporting UID `0` and atomic allowlist replacement).
 
 - **Universal Kernel Compatibility (Linux 4.14 to < 6.13.0)**:
   - **Android GKI & Modern Kernels (`5.10–6.12`)**: resolves `mm_struct->mmap_lock` via KernelPatch BTF first, falling back to a layout-validated GKI offset table (or safe read-only *lockless* mode if layout invariants do not match).
@@ -75,15 +80,16 @@ It provides direct process memory read, write, virtual-to-physical (`V2P`) trans
 ```text
 HuntMemory-KPM/
 ├── include/
-│   └── hmkpm_uapi.h         # Shared C/C++ userspace & kernel protocol UAPI (v3.0.0)
+│   └── hmkpm_uapi.h         # Shared C/C++ userspace & kernel protocol UAPI (v3.1.0)
 ├── src/
 │   ├── hmkpm_internal.h     # Internal kernel declarations, inline atomics & helpers
 │   ├── main.c               # KPM lifecycle, BTF mmap_lock resolution, syscall dispatch
 │   ├── sw_pan.c             # Software PAN detection & user-memory transfer wrappers
 │   ├── mmu.c                # TCR_EL1/MAIR_EL1 setup, pgt_walk_va() & ENUM_REGIONS
+│   ├── vma.c                # Optional BTF-gated VMA / Maple Tree enumeration (ENUM_VMAS)
 │   ├── io.c                 # Single, Batch, V2P, READ_CHAIN & ARM64 I-Cache sync
 │   ├── scan.c               # In-kernel scanner (SCAN_KERNEL & SCAN_REFINE)
-│   ├── fsnotify_filter.c    # /proc fsnotify event filter (BTF + nofault + PID scoping)
+│   ├── fsnotify_filter.c    # /proc fsnotify event filter (BTF + nofault + caller-UID control)
 │   └── disasm_legacy.c      # Legacy ARM64 disassembler for mmap_sem (< 5.10)
 ├── KPM-Headers/             # Vendored KernelPatch 0.13.9 headers (read-only)
 └── Makefile                 # Cross-compiles src/*.c and links single hmkpm.kpm (ld -r)
@@ -130,7 +136,9 @@ syscall(__NR_getresuid, magic, user_buffer, total_size);
 | `HMKPM_MAGIC_SCAN_KERNEL` | `0x484D4B5053` | Accelerated In-Kernel Memory Scanner |
 | `HMKPM_MAGIC_READ_CHAIN` | `0x484D4B5054` | In-Kernel Multi-Hop Pointer Chain Resolution |
 | `HMKPM_MAGIC_SCAN_REFINE` | `0x484D4B5055` | In-Kernel Scan Candidate Refinement (*in-place*) |
-| `HMKPM_MAGIC_ENUM_REGIONS` | `0x484D4B5056` | Hardware Page-Table Mapped-Region Enumeration |
+| `HMKPM_MAGIC_ENUM_REGIONS` | `0x484D4B5056` | Hardware Page-Table Mapped-Region Enumeration (Layer 1) |
+| `HMKPM_MAGIC_ENUM_VMAS` | `0x484D4B5057` | Optional BTF-Gated VMA / Maple Tree Enumeration with Names (Layer 2) |
+| `HMKPM_MAGIC_FSNOTIFY_CTL` | `0x484D4B5058` | `/proc` fsnotify Filter Mode & Caller-UID Allowlist Control |
 
 ### Memory Layouts
 
@@ -138,10 +146,10 @@ syscall(__NR_getresuid, magic, user_buffer, total_size);
 ```c
 #include "hmkpm_uapi.h"
 
-struct hmkpm_version_info version_info; // 80 bytes (v3.0.0 telemetry)
+struct hmkpm_version_info version_info; // 80 bytes (v3.1.0 telemetry)
 long ret = syscall(__NR_getresuid, HMKPM_MAGIC, &version_info, sizeof(version_info));
 // ret: ((HMKPM_VERSION_CODE << 40) | HMKPM_MAGIC)
-// version_info.struct_size: 80, version_info.version_str: "3.0.0"
+// version_info.struct_size: 80, version_info.version_str: "3.1.0"
 // Fast ret-only probe: syscall(__NR_getresuid, HMKPM_MAGIC, NULL, 0);
 // Passing a non-NULL invalid pointer or mismatched (ptr, len) returns -EINVAL.
 ```
@@ -186,10 +194,21 @@ long ret = syscall(__NR_getresuid, HMKPM_MAGIC, &version_info, sizeof(version_in
 [ Candidates (in-place): uint64_t[count] or struct hmkpm_scan_val_match[count] ]
 ```
 
-#### 8. Mapped-Region Enumeration Layout
+#### 8. Mapped-Region Enumeration Layout (Layer 1)
 ```text
 [ struct hmkpm_enum_hdr (40 bytes) ]
 [ struct hmkpm_region_entry[max_regions] (24 bytes each) ]
+```
+
+#### 9. Named VMA Enumeration Layout (Layer 2, BTF-Gated)
+```text
+[ struct hmkpm_vma_hdr (40 bytes) ]
+[ struct hmkpm_vma_entry[max_entries] (288 bytes each) ]
+```
+
+#### 10. `/proc` fsnotify Filter Control Layout
+```text
+[ struct hmkpm_fsnotify_ctl (88 bytes) ]
 ```
 
 ---
@@ -204,8 +223,8 @@ HuntMemory-KPM supports runtime control commands via `kpmctl` or the KernelPatch
 | `disable` / `off` / `stop` / `0` | Disable syscall dispatch and `/proc` event filtering |
 | `status` / `state` / `get` | Query current status (`active` / `inactive`) |
 | `toggle` | Toggle current active state |
-| `info` / `diag` | Query compact runtime telemetry (`ver`, `active`, `kver`, `page`, `va`, `tbi0`, `lock`, `sw_pan`, `fsnotify`) |
-| `fsnotify [status\|global\|off\|pids\|add <pid>\|del <pid>\|clear]` | Configure or inspect `/proc` `fsnotify` event filtering scope |
+| `info` / `diag` | Query compact runtime telemetry (`ver`, `active`, `kver`, `page`, `va`, `tbi0`, `lock`, `sw_pan`, `fsnotify`, `vma`) |
+| `fsnotify [status\|global\|off\|uids\|add <uid>\|del <uid>\|clear]` | Configure or inspect `/proc` `fsnotify` event filtering scope and caller-UID allowlist |
 
 ---
 

@@ -19,6 +19,7 @@
 #include <ksyms.h>
 #include <ktypes.h>
 #include <linux/bitops.h>
+#include <linux/cred.h>
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
@@ -57,6 +58,7 @@ struct rw_semaphore;
 #define HMKPM_CHAIN_CHUNK_REQS		16U
 #define HMKPM_REFINE_CHUNK_BYTES	256U /* 32 VAs or 16 (va, value) pairs */
 #define HMKPM_ENUM_CHUNK_ENTRIES	32U
+#define HMKPM_VMA_CHUNK_ENTRIES		3U /* 3 * 288B = 864B stack staging buffer */
 
 /* Shared module runtime state (defined in src/main.c) */
 extern bool hook_active;
@@ -136,6 +138,34 @@ static inline int hmkpm_atomic_add_return(volatile int *v, int delta)
 		     : "r"(delta)
 		     : "memory");
 	return result;
+}
+
+static inline int hmkpm_atomic_cmpxchg(volatile int *v, int old_val, int new_val)
+{
+	int cur;
+	unsigned int tmp;
+
+	asm volatile("1: ldaxr %w0, %2\n"
+		     "   cmp   %w0, %w3\n"
+		     "   b.ne  2f\n"
+		     "   stlxr %w1, %w4, %2\n"
+		     "   cbnz  %w1, 1b\n"
+		     "   dmb   ish\n"
+		     "   b     3f\n"
+		     "2: clrex\n"
+		     "3:\n"
+		     : "=&r"(cur), "=&r"(tmp), "+Q"(*v)
+		     : "r"(old_val), "r"(new_val)
+		     : "cc", "memory");
+	return cur;
+}
+
+static inline void hmkpm_atomic_store_release(volatile int *v, int val)
+{
+	asm volatile("stlr %w1, %0"
+		     : "=Q"(*v)
+		     : "r"(val)
+		     : "memory");
 }
 
 static inline void hmkpm_enter_in_flight(void)
@@ -429,8 +459,8 @@ static inline const char *hmkpm_fsnotify_mode_name(uint8_t mode)
 	switch (mode) {
 	case HMKPM_FSNOTIFY_GLOBAL:
 		return "global";
-	case HMKPM_FSNOTIFY_CALLER_PIDS:
-		return "pids";
+	case HMKPM_FSNOTIFY_CALLER_UIDS:
+		return "uids";
 	default:
 		return "off";
 	}
@@ -455,6 +485,12 @@ uint64_t pgt_pgtable_to_tkpa(uint64_t pgd, uint64_t va, bool is_write);
 uint64_t pgt_pgtable_inspect(uint64_t pgd, uint64_t va, uint32_t *out_flags, uint32_t *out_page_size);
 void hmkpm_handle_enum_regions(hook_fargs3_t *args, void __user *user_ptr, uint64_t total_len);
 
+/* src/vma.c */
+void hmkpm_vma_init(void);
+bool hmkpm_vma_is_available(void);
+const char *hmkpm_vma_backend_name(void);
+void hmkpm_handle_enum_vmas(hook_fargs3_t *args, void __user *user_ptr, uint64_t total_len);
+
 /* src/io.c */
 void hmkpm_handle_single(hook_fargs3_t *args, void __user *user_ptr, uint64_t total_len, uint64_t magic);
 void hmkpm_handle_batch(hook_fargs3_t *args, void __user *user_ptr, uint64_t total_len, uint64_t magic);
@@ -471,6 +507,7 @@ void hmkpm_fsnotify_exit(void);
 bool hmkpm_fsnotify_is_hooked(void);
 uint8_t hmkpm_get_fsnotify_mode(void);
 long hmkpm_fsnotify_ctl(const char *subcmd, char *out_buf, size_t out_cap);
+void hmkpm_handle_fsnotify_ctl(hook_fargs3_t *args, void __user *user_ptr, uint64_t total_len);
 
 /* src/disasm_legacy.c */
 int find_mm_mmap_sem_offset(unsigned int *offset);
@@ -560,8 +597,11 @@ static inline uint64_t hmkpm_get_active_features(void)
 		feat |= HMKPM_FEATURE_LOCKLESS;
 	}
 
+	if (hmkpm_vma_is_available())
+		feat |= HMKPM_FEATURE_ENUM_VMAS;
+
 	if (hmkpm_fsnotify_is_hooked())
-		feat |= HMKPM_FEATURE_FSNOTIFY_FILTER;
+		feat |= (HMKPM_FEATURE_FSNOTIFY_FILTER | HMKPM_FEATURE_FSNOTIFY_CTL);
 
 	return feat;
 }

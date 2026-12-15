@@ -35,10 +35,8 @@
 #include <userd.h>
 #endif
 
-#include <kpscauth.h>
-#include <kpsecret.h>
-
 #define MAX_KEY_LEN 128
+#define KP_GFP_KERNEL 0xcc0u /* __GFP_RECLAIM | __GFP_IO | __GFP_FS */
 
 #include <linux/umh.h>
 
@@ -62,10 +60,16 @@ static long call_panic()
 
 static long call_klog(const char __user *arg1)
 {
-    char buf[1024];
-    long len = compat_strncpy_from_user(buf, arg1, sizeof(buf));
-    if (len <= 0) return -EINVAL;
-    if (len > 0) logki("user log: %s", buf);
+    char *buf = kmalloc(1024, KP_GFP_KERNEL);
+    if (!buf) return -ENOMEM;
+    long len = compat_strncpy_from_user(buf, arg1, 1024);
+    if (len <= 0) {
+        kfree(buf);
+        return -EINVAL;
+    }
+    buf[1023] = '\0';
+    logki("user log: %s", buf);
+    kfree(buf);
     return 0;
 }
 
@@ -80,20 +84,40 @@ static long call_buildtime(char __user *out_buildtime, int u_len)
 
 static long call_kpm_load(const char __user *arg1, const char *__user arg2, void *__user reserved)
 {
-    char path[1024], args[KPM_ARGS_LEN];
-    long pathlen = compat_strncpy_from_user(path, arg1, sizeof(path));
-    if (pathlen <= 0) return -EINVAL;
-    long arglen = compat_strncpy_from_user(args, arg2, sizeof(args));
-    return load_module_path(path, arglen <= 0 ? 0 : args, reserved);
+    char *path = kmalloc(1024, KP_GFP_KERNEL);
+    char *args = kmalloc(KPM_ARGS_LEN, KP_GFP_KERNEL);
+    if (!path || !args) {
+        kfree(path);
+        kfree(args);
+        return -ENOMEM;
+    }
+    long pathlen = compat_strncpy_from_user(path, arg1, 1024);
+    if (pathlen <= 0) {
+        kfree(path);
+        kfree(args);
+        return -EINVAL;
+    }
+    long arglen = compat_strncpy_from_user(args, arg2, KPM_ARGS_LEN);
+    long rc = load_module_path(path, arglen <= 0 ? 0 : args, reserved);
+    kfree(path);
+    kfree(args);
+    return rc;
 }
 
 static long call_kpm_control(const char __user *arg1, const char *__user arg2, void *__user out_msg, int outlen)
 {
-    char name[KPM_NAME_LEN], args[KPM_ARGS_LEN];
+    char name[KPM_NAME_LEN];
+    char *args = kmalloc(KPM_ARGS_LEN, KP_GFP_KERNEL);
+    if (!args) return -ENOMEM;
     long namelen = compat_strncpy_from_user(name, arg1, sizeof(name));
-    if (namelen <= 0) return -EINVAL;
-    long arglen = compat_strncpy_from_user(args, arg2, sizeof(args));
-    return module_control0(name, arglen <= 0 ? 0 : args, out_msg, outlen);
+    if (namelen <= 0) {
+        kfree(args);
+        return -EINVAL;
+    }
+    long arglen = compat_strncpy_from_user(args, arg2, KPM_ARGS_LEN);
+    long rc = module_control0(name, arglen <= 0 ? 0 : args, out_msg, outlen);
+    kfree(args);
+    return rc;
 }
 
 static long call_kpm_unload(const char *__user arg1, void *__user reserved)
@@ -112,12 +136,21 @@ static long call_kpm_nums()
 static long call_kpm_list(char *__user names, int len)
 {
     if (len <= 0) return -EINVAL;
-    char buf[4096] = { 0 };
-    int sz = list_modules(buf, sizeof(buf));
-    if (sz < 0) return sz;
-    if (sz > len) return -ENOBUFS;
+    char *buf = kmalloc(4096, KP_GFP_KERNEL);
+    if (!buf) return -ENOMEM;
+    buf[0] = '\0';
+    int sz = list_modules(buf, 4096);
+    if (sz < 0) {
+        kfree(buf);
+        return sz;
+    }
+    if (sz > len) {
+        kfree(buf);
+        return -ENOBUFS;
+    }
     int copy_len = sz > 0 ? sz : 1;
     int rc = compat_copy_to_user(names, buf, copy_len);
+    kfree(buf);
     return rc == copy_len ? sz : -EFAULT;
 }
 
@@ -125,13 +158,25 @@ static long call_kpm_info(const char *__user uname, char *__user out_info, int o
 {
     if (out_len <= 0) return -EINVAL;
     char name[64];
-    char buf[2048];
+    char *buf = kmalloc(2048, KP_GFP_KERNEL);
+    if (!buf) return -ENOMEM;
     int len = compat_strncpy_from_user(name, uname, sizeof(name));
-    if (len <= 0) return -EINVAL;
-    int sz = get_module_info(name, buf, sizeof(buf));
-    if (sz < 0) return sz;
-    if (sz > out_len) return -ENOBUFS;
+    if (len <= 0) {
+        kfree(buf);
+        return -EINVAL;
+    }
+    int sz = get_module_info(name, buf, 2048);
+    if (sz < 0) {
+        kfree(buf);
+        return sz;
+    }
+    if (sz > 2048) sz = 2048;
+    if (sz > out_len) {
+        kfree(buf);
+        return -ENOBUFS;
+    }
     sz = compat_copy_to_user(out_info, buf, sz);
+    kfree(buf);
     return sz;
 }
 
@@ -157,33 +202,20 @@ static long call_su_task(pid_t pid, struct su_profile *__user uprofile)
 
 static long call_skey_get(char *__user out_key, int out_len)
 {
-    /* Backward compat: return the superkey so callers can verify they hold
-     * the right credential.  If KP_HIDE_SUPERKEY is defined at build time,
-     * returns -EOPNOTSUPP instead (for hardened deployments where the key
-     * should never cross the kernel boundary in plaintext). */
-#ifdef KP_HIDE_SUPERKEY
-    return -EOPNOTSUPP;
-#else
     const char *key = get_superkey();
     int klen = strlen(key);
-    if (!out_key || out_len <= klen) return -ENOBUFS;
-    return compat_copy_to_user(out_key, key, klen + 1) == klen + 1 ? 0 : -EFAULT;
-#endif
+    if (klen >= out_len) return -ENOMEM;
+    int rc = compat_copy_to_user(out_key, key, klen + 1);
+    return rc;
 }
 
 static long call_skey_set(char *__user new_key)
 {
-    char buf[SUPER_KEY_LEN + 2] = { 0 };
-    long copied = compat_strncpy_from_user(buf, new_key, sizeof(buf));
-    long rc = 0;
-    unsigned long len = kp_secret_length(buf, sizeof(buf));
-    if (copied < 0) rc = copied;
-    else if (!copied) rc = -EFAULT;
-    else if (!len) rc = -EINVAL;
-    else if (len >= SUPER_KEY_LEN) rc = -E2BIG;
-    else reset_superkey(buf); /* Never dereference a __user pointer in reset_superkey. */
-    kp_secret_wipe(buf, sizeof(buf));
-    return rc;
+    char buf[SUPER_KEY_LEN];
+    int len = compat_strncpy_from_user(buf, new_key, sizeof(buf));
+    if (len >= SUPER_KEY_LEN && buf[SUPER_KEY_LEN - 1]) return -E2BIG;
+    reset_superkey(new_key);
+    return 0;
 }
 
 static long call_skey_root_enable(int enable)
@@ -196,10 +228,6 @@ static long call_grant_uid(struct su_profile *__user uprofile)
 {
     struct su_profile *profile = memdup_user(uprofile, sizeof(struct su_profile));
     if (!profile || IS_ERR(profile)) return PTR_ERR(profile);
-    if (strnlen(profile->scontext, sizeof(profile->scontext)) == sizeof(profile->scontext)) {
-        kvfree(profile);
-        return -E2BIG;
-    }
     int rc = su_add_allow_uid(profile->uid, profile->to_uid, profile->scontext);
     kvfree(profile);
     return rc;
@@ -294,9 +322,6 @@ static long call_kstorage_remove(int gid, long did)
 
 static long supercall(int is_authed, long cmd, long arg1, long arg2, long arg3, long arg4)
 {
-    if (!is_authed && !kp_supercall_allowed_for_su(cmd)) return -EPERM;
-    if (!is_authed && cmd == SUPERCALL_SU_PROFILE && (uid_t)arg1 != current_uid()) return -EPERM;
-
     switch (cmd) {
     case SUPERCALL_HELLO:
         logki(SUPERCALL_HELLO_ECHO "\n");
@@ -418,6 +443,12 @@ int is_trusted_manager_uid(uid_t uid)
 static void before(hook_fargs6_t *args, void *udata)
 {
     int uid = current_uid();
+    int trusted_mgr = is_trusted_manager_uid(uid);
+    int su_allow = !trusted_mgr && is_su_allow_uid(uid);
+    /* Match su_syscall_gate(): reject unprivileged callers before reading
+     * arg0 or calling auth_superkey(), eliminating the syscall 45 timing
+     * oracle even on the per-syscall fallback path. */
+    if (uid != 0 && !trusted_mgr && !su_allow) return;
     if (get_ap_mod_exclude(uid)) return;
 
     int is_trusted_caller = 0;
@@ -427,15 +458,14 @@ static void before(hook_fargs6_t *args, void *udata)
         
         char key[MAX_KEY_LEN] = { 0 };
         long len = compat_strncpy_from_user(key, key_user, MAX_KEY_LEN);
-        if (len > 0) is_authed = !auth_superkey(key);
-        kp_secret_wipe(key, sizeof(key));
         if (len <= 0) return;
+        is_authed = !auth_superkey(key);
         is_trusted_caller = is_authed;
     }
-    if (is_trusted_manager_uid(uid)) {
+    if (trusted_mgr) {
         is_trusted_caller = 1;
         is_authed = 1;
-    } else if (is_su_allow_uid(uid)) {
+    } else if (su_allow) {
         is_trusted_caller = 1;
     }
 
@@ -462,11 +492,13 @@ int supercall_install()
 {
     int rc = 0;
 
-    /* The magic supercall short-circuits the real syscall. hook_syscalln_override
-     * routes it through the global dispatcher when that is hooked at
-     * invoke_syscall, so syscall 45 uses the same single trampoline as every
-     * other syscall; it falls back to the per-syscall hook otherwise. */
-    hook_err_t err = hook_syscalln_override(__NR_supercall, 6, before, 0, 0);
+    /* Route syscall 45 through the gated global dispatcher whenever
+     * invoke_syscall granularity is active so skip_origin works and
+     * unprivileged callers never touch a per-syscall hook on sys_truncate;
+     * otherwise fall back to hook_syscalln() (before() still uid-gates). */
+    hook_err_t err = syscall_hook_dispatch_can_skip()
+                         ? hook_syscalln_gated(__NR_supercall, 6, before, 0, 0)
+                         : hook_syscalln(__NR_supercall, 6, before, 0, 0);
     if (err) {
         log_boot("install supercall hook error: %d\n", err);
         rc = err;

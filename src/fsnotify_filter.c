@@ -13,18 +13,32 @@
 #define SUPER_BLOCK_OFF		40
 #define MAGIC_OFF		96
 
-#define HMKPM_FSNOTIFY_MAX_PIDS	8U
-
 static unsigned long fsnotify_addr = 0;
 static bool fsnotify_hooked = false;
 static int fsnotify_inode_sb_off = SUPER_BLOCK_OFF;
 static int fsnotify_sb_magic_off = MAGIC_OFF;
-static int fsnotify_tgid_off = -1;
-static pid_t (*kf_fsnotify_task_pid_nr_ns)(struct task_struct *task,
-					   enum pid_type type,
-					   struct pid_namespace *ns) = NULL;
+static int fsnotify_cred_off = -1;
+static int fsnotify_uid_off = -1;
+
+/*
+ * Writer-side spinlock serializing concurrent KPM_CTL0 and syscall control
+ * mutations. The fsnotify hook path (before_fsnotify) never takes this lock
+ * and reads mode / allowlist entries strictly via READ_ONCE + smp_rmb().
+ */
+static volatile int fsnotify_ctl_lock = 0;
 static volatile uint8_t fsnotify_mode = HMKPM_FSNOTIFY_OFF;
-static volatile int32_t fsnotify_caller_pids[HMKPM_FSNOTIFY_MAX_PIDS];
+static volatile uint32_t fsnotify_caller_uids[HMKPM_FSNOTIFY_MAX_UIDS];
+
+static inline void hmkpm_fsnotify_lock(void)
+{
+	while (hmkpm_atomic_cmpxchg(&fsnotify_ctl_lock, 0, 1) != 0)
+		hmkpm_cpu_relax();
+}
+
+static inline void hmkpm_fsnotify_unlock(void)
+{
+	hmkpm_atomic_store_release(&fsnotify_ctl_lock, 0);
+}
 
 static void hmkpm_fsnotify_resolve_offsets(void)
 {
@@ -35,81 +49,89 @@ static void hmkpm_fsnotify_resolve_offsets(void)
 		(kp_btf_available_fn)symbol_lookup_name("kp_btf_available");
 	kp_btf_member_offset_fn btf_off =
 		(kp_btf_member_offset_fn)symbol_lookup_name("kp_btf_member_offset");
+	bool sb_from_btf = false;
 
 	fsnotify_inode_sb_off = SUPER_BLOCK_OFF;
 	fsnotify_sb_magic_off = MAGIC_OFF;
-	fsnotify_tgid_off = (task_struct_offset.tgid_offset >= 0 &&
-			     (task_struct_offset.tgid_offset & 3) == 0) ?
-			    (int)task_struct_offset.tgid_offset : -1;
+	fsnotify_cred_off = (task_struct_offset.cred_offset >= 0 &&
+			     (task_struct_offset.cred_offset & 7) == 0) ?
+			    (int)task_struct_offset.cred_offset : -1;
+	fsnotify_uid_off = (cred_offset.uid_offset >= 0 &&
+			    (cred_offset.uid_offset & 3) == 0) ?
+			   (int)cred_offset.uid_offset : -1;
 
 	if (btf_avail && btf_off && btf_avail()) {
 		long sb_off = btf_off("inode", "i_sb");
 		long magic_off = btf_off("super_block", "s_magic");
 
-		if (fsnotify_tgid_off < 0) {
-			long tgid_off = btf_off("task_struct", "tgid");
+		if (fsnotify_cred_off < 0) {
+			long c_off = btf_off("task_struct", "cred");
 
-			if (tgid_off >= 0 && tgid_off < 0x4000 && (tgid_off & 3) == 0)
-				fsnotify_tgid_off = (int)tgid_off;
+			if (c_off >= 0 && c_off < 0x4000 && (c_off & 7) == 0)
+				fsnotify_cred_off = (int)c_off;
+		}
+
+		if (fsnotify_uid_off < 0) {
+			long u_off = btf_off("cred", "uid");
+
+			if (u_off >= 0 && u_off < 512 && (u_off & 3) == 0)
+				fsnotify_uid_off = (int)u_off;
 		}
 
 		if (sb_off >= 0 && sb_off < 4096 && (sb_off & 7) == 0 &&
 		    magic_off >= 0 && magic_off < 4096 && (magic_off & 7) == 0) {
 			fsnotify_inode_sb_off = (int)sb_off;
 			fsnotify_sb_magic_off = (int)magic_off;
-			hmkpm_info("fsnotify offsets resolved via BTF: inode.i_sb=%d, super_block.s_magic=%d\n",
-				   fsnotify_inode_sb_off, fsnotify_sb_magic_off);
-			return;
+			sb_from_btf = true;
+		} else {
+			hmkpm_warn("fsnotify BTF lookup returned invalid offsets (i_sb=%ld, s_magic=%ld), using GKI fallback\n",
+				   sb_off, magic_off);
 		}
-		hmkpm_warn("fsnotify BTF lookup returned invalid offsets (i_sb=%ld, s_magic=%ld), using GKI fallback\n",
-			   sb_off, magic_off);
 	}
 
-	hmkpm_info("fsnotify offsets using GKI fallback: inode.i_sb=%d, super_block.s_magic=%d\n",
-		   fsnotify_inode_sb_off, fsnotify_sb_magic_off);
+	hmkpm_info("fsnotify offsets (%s): inode.i_sb=%d super_block.s_magic=%d task.cred=%d cred.uid=%d\n",
+		   sb_from_btf ? "BTF" : "GKI fallback",
+		   fsnotify_inode_sb_off, fsnotify_sb_magic_off,
+		   fsnotify_cred_off, fsnotify_uid_off);
 }
 
-static inline bool hmkpm_fsnotify_can_resolve_tgid(void)
+static inline bool hmkpm_fsnotify_can_resolve_uid(void)
 {
-	if (fsnotify_tgid_off >= 0 && (fsnotify_tgid_off & 3) == 0)
-		return true;
-	if (task_struct_offset.tgid_offset >= 0 &&
-	    (task_struct_offset.tgid_offset & 3) == 0)
-		return true;
-	return (kf_fsnotify_task_pid_nr_ns != NULL);
+	return (fsnotify_cred_off >= 0 && (fsnotify_cred_off & 7) == 0 &&
+		fsnotify_uid_off >= 0 && (fsnotify_uid_off & 3) == 0);
 }
 
-static inline bool hmkpm_fsnotify_current_tgid(int32_t *out_tgid)
+static inline bool hmkpm_fsnotify_current_uid(uint32_t *out_uid)
 {
 	struct task_struct *cur = current;
-	int tgid_off;
+	uintptr_t cred_addr = 0;
+	uint32_t uid = HMKPM_FSNOTIFY_INVALID_UID;
+
+	if (!hmkpm_fsnotify_can_resolve_uid())
+		return false;
 
 	if (!cur || is_bad_address(cur))
 		return false;
 
-	tgid_off = (fsnotify_tgid_off >= 0) ? fsnotify_tgid_off :
-					      (int)task_struct_offset.tgid_offset;
-	if (tgid_off >= 0 && (tgid_off & 3) == 0) {
-		int32_t tgid = 0;
+	if (hmkpm_copy_from_kernel_nofault(&cred_addr,
+					   (const void *)((uintptr_t)cur + (uintptr_t)fsnotify_cred_off),
+					   sizeof(cred_addr)) != 0)
+		return false;
 
-		if (hmkpm_copy_from_kernel_nofault(&tgid,
-						   (const void *)((uintptr_t)cur + (uintptr_t)tgid_off),
-						   sizeof(tgid)) == 0 && tgid > 0) {
-			*out_tgid = tgid;
-			return true;
-		}
-	}
+	if (!cred_addr || is_bad_address((void *)cred_addr) ||
+	    (cred_addr & 7UL) != 0 || cred_addr >= (uintptr_t)-4096UL)
+		return false;
 
-	if (kf_fsnotify_task_pid_nr_ns) {
-		pid_t tgid = kf_fsnotify_task_pid_nr_ns(cur, PIDTYPE_TGID, NULL);
+	if (hmkpm_copy_from_kernel_nofault(&uid,
+					   (const void *)(cred_addr + (uintptr_t)fsnotify_uid_off),
+					   sizeof(uid)) != 0)
+		return false;
 
-		if (tgid > 0) {
-			*out_tgid = (int32_t)tgid;
-			return true;
-		}
-	}
+	if (uid == HMKPM_FSNOTIFY_INVALID_UID)
+		return false;
 
-	return false;
+	*out_uid = uid;
+	return true;
 }
 
 static inline bool is_proc_inode(const struct inode *inode)
@@ -118,7 +140,7 @@ static inline bool is_proc_inode(const struct inode *inode)
 	uintptr_t sb_addr = 0;
 	unsigned long s_magic = 0;
 
-	if (!i_addr || is_bad_address((void *)i_addr) || (i_addr & 7) || i_addr >= (uintptr_t)-4096UL)
+	if (!i_addr || is_bad_address((void *)i_addr) || (i_addr & 7UL) || i_addr >= (uintptr_t)-4096UL)
 		return false;
 
 	if (hmkpm_copy_from_kernel_nofault(&sb_addr,
@@ -126,7 +148,7 @@ static inline bool is_proc_inode(const struct inode *inode)
 					   sizeof(sb_addr)) != 0)
 		return false;
 
-	if (!sb_addr || is_bad_address((void *)sb_addr) || (sb_addr & 7) || sb_addr >= (uintptr_t)-4096UL)
+	if (!sb_addr || is_bad_address((void *)sb_addr) || (sb_addr & 7UL) || sb_addr >= (uintptr_t)-4096UL)
 		return false;
 
 	if (hmkpm_copy_from_kernel_nofault(&s_magic,
@@ -165,17 +187,17 @@ static void before_fsnotify(hook_fargs7_t *args, void *udata)
 	if (unlikely(READ_ONCE(module_exiting)) || !READ_ONCE(hook_active))
 		goto out_leave;
 
-	if (mode == HMKPM_FSNOTIFY_CALLER_PIDS) {
-		int32_t cur_tgid = 0;
+	if (mode == HMKPM_FSNOTIFY_CALLER_UIDS) {
+		uint32_t cur_uid = HMKPM_FSNOTIFY_INVALID_UID;
 		bool match = false;
 		unsigned int i;
 
-		if (!hmkpm_fsnotify_current_tgid(&cur_tgid))
+		if (!hmkpm_fsnotify_current_uid(&cur_uid))
 			goto out_leave;
 
 		smp_rmb();
-		for (i = 0; i < HMKPM_FSNOTIFY_MAX_PIDS; i++) {
-			if (READ_ONCE(fsnotify_caller_pids[i]) == cur_tgid) {
+		for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++) {
+			if (READ_ONCE(fsnotify_caller_uids[i]) == cur_uid) {
 				match = true;
 				break;
 			}
@@ -197,7 +219,143 @@ out_leave:
 	hmkpm_leave_in_flight();
 }
 
-static int hmkpm_parse_pos_pid(const char *s, int32_t *out_pid)
+/* Writer-locked allowlist and mode helpers (caller holds fsnotify_ctl_lock) */
+static long hmkpm_fsnotify_set_mode_locked(uint32_t mode)
+{
+	if (mode == HMKPM_FSNOTIFY_OFF || mode == HMKPM_FSNOTIFY_GLOBAL) {
+		WRITE_ONCE(fsnotify_mode, (uint8_t)mode);
+		smp_wmb();
+		return 0;
+	}
+
+	if (mode == HMKPM_FSNOTIFY_CALLER_UIDS) {
+		if (!hmkpm_fsnotify_can_resolve_uid())
+			return -EOPNOTSUPP;
+		WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_CALLER_UIDS);
+		smp_wmb();
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static long hmkpm_fsnotify_add_uid_locked(uint32_t uid, bool *already_present)
+{
+	int free_idx = -1;
+	unsigned int i;
+
+	if (already_present)
+		*already_present = false;
+
+	if (uid == HMKPM_FSNOTIFY_INVALID_UID)
+		return -EINVAL;
+
+	for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++) {
+		uint32_t cur = READ_ONCE(fsnotify_caller_uids[i]);
+
+		if (cur == uid) {
+			if (already_present)
+				*already_present = true;
+			return 0;
+		}
+		if (cur == HMKPM_FSNOTIFY_INVALID_UID && free_idx < 0)
+			free_idx = (int)i;
+	}
+
+	if (free_idx < 0)
+		return -ENOSPC;
+
+	smp_wmb();
+	WRITE_ONCE(fsnotify_caller_uids[free_idx], uid);
+	smp_wmb();
+	return 0;
+}
+
+static long hmkpm_fsnotify_del_uid_locked(uint32_t uid)
+{
+	unsigned int i;
+
+	if (uid == HMKPM_FSNOTIFY_INVALID_UID)
+		return -EINVAL;
+
+	for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++) {
+		if (READ_ONCE(fsnotify_caller_uids[i]) == uid) {
+			WRITE_ONCE(fsnotify_caller_uids[i], HMKPM_FSNOTIFY_INVALID_UID);
+			smp_wmb();
+			return 0;
+		}
+	}
+
+	return -ENOENT;
+}
+
+static void hmkpm_fsnotify_clear_uids_locked(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++)
+		WRITE_ONCE(fsnotify_caller_uids[i], HMKPM_FSNOTIFY_INVALID_UID);
+	smp_wmb();
+}
+
+static long hmkpm_fsnotify_set_uids_locked(const uint32_t *in_uids, uint32_t in_count)
+{
+	uint32_t dedup[HMKPM_FSNOTIFY_MAX_UIDS];
+	uint32_t out_count = 0;
+	unsigned int i;
+	unsigned int j;
+
+	if (in_count > HMKPM_FSNOTIFY_MAX_UIDS)
+		return -EINVAL;
+
+	for (i = 0; i < in_count; i++) {
+		uint32_t uid = in_uids[i];
+		bool dup = false;
+
+		if (uid == HMKPM_FSNOTIFY_INVALID_UID)
+			return -EINVAL;
+
+		for (j = 0; j < out_count; j++) {
+			if (dedup[j] == uid) {
+				dup = true;
+				break;
+			}
+		}
+
+		if (!dup)
+			dedup[out_count++] = uid;
+	}
+
+	for (i = 0; i < out_count; i++)
+		WRITE_ONCE(fsnotify_caller_uids[i], dedup[i]);
+	for (; i < HMKPM_FSNOTIFY_MAX_UIDS; i++)
+		WRITE_ONCE(fsnotify_caller_uids[i], HMKPM_FSNOTIFY_INVALID_UID);
+	smp_wmb();
+	return 0;
+}
+
+static void hmkpm_fsnotify_snapshot_locked(struct hmkpm_fsnotify_ctl *out)
+{
+	bool hooked = READ_ONCE(fsnotify_hooked);
+	uint32_t count = 0;
+	unsigned int i;
+
+	out->hooked = hooked ? 1U : 0U;
+	out->mode = hooked ? (uint32_t)READ_ONCE(fsnotify_mode) : (uint32_t)HMKPM_FSNOTIFY_OFF;
+
+	for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++) {
+		uint32_t uid = READ_ONCE(fsnotify_caller_uids[i]);
+
+		if (uid != HMKPM_FSNOTIFY_INVALID_UID)
+			out->uids[count++] = uid;
+	}
+
+	out->uid_count = count;
+	for (i = count; i < HMKPM_FSNOTIFY_MAX_UIDS; i++)
+		out->uids[i] = HMKPM_FSNOTIFY_INVALID_UID;
+}
+
+static int hmkpm_parse_uid(const char *s, uint32_t *out_uid)
 {
 	uint64_t val = 0;
 	bool has_digit = false;
@@ -209,47 +367,44 @@ static int hmkpm_parse_pos_pid(const char *s, int32_t *out_pid)
 	while (*s >= '0' && *s <= '9') {
 		has_digit = true;
 		val = val * 10ULL + (uint64_t)(*s - '0');
-		if (val > 2147483647ULL)
+		if (val >= (uint64_t)HMKPM_FSNOTIFY_INVALID_UID)
 			return -EINVAL;
 		s++;
 	}
 
-	if (!has_digit || val == 0)
+	if (!has_digit)
 		return -EINVAL;
 
 	s = hmkpm_skip_spaces(s);
 	if (*s != '\0')
 		return -EINVAL;
 
-	*out_pid = (int32_t)val;
+	*out_uid = (uint32_t)val;
 	return 0;
 }
 
 static void hmkpm_fsnotify_format_status(char *out_buf, size_t out_cap)
 {
+	struct hmkpm_fsnotify_ctl snap;
 	struct hmkpm_strbuf sb;
-	bool hooked = READ_ONCE(fsnotify_hooked);
-	uint8_t mode = hooked ? READ_ONCE(fsnotify_mode) : HMKPM_FSNOTIFY_OFF;
-	bool first = true;
 	unsigned int i;
+
+	hmkpm_memzero(&snap, sizeof(snap));
+	hmkpm_fsnotify_lock();
+	hmkpm_fsnotify_snapshot_locked(&snap);
+	hmkpm_fsnotify_unlock();
 
 	hmkpm_sb_init(&sb, out_buf, out_cap);
 	hmkpm_sb_puts(&sb, "fsnotify: hooked=");
-	hmkpm_sb_putc(&sb, hooked ? '1' : '0');
+	hmkpm_sb_putc(&sb, snap.hooked ? '1' : '0');
 	hmkpm_sb_puts(&sb, " mode=");
-	hmkpm_sb_puts(&sb, hmkpm_fsnotify_mode_name(mode));
-	hmkpm_sb_puts(&sb, " pids=[");
+	hmkpm_sb_puts(&sb, hmkpm_fsnotify_mode_name((uint8_t)snap.mode));
+	hmkpm_sb_puts(&sb, " uids=[");
 
-	smp_rmb();
-	for (i = 0; i < HMKPM_FSNOTIFY_MAX_PIDS; i++) {
-		int32_t pid = READ_ONCE(fsnotify_caller_pids[i]);
-
-		if (pid <= 0)
-			continue;
-		if (!first)
+	for (i = 0; i < snap.uid_count; i++) {
+		if (i > 0)
 			hmkpm_sb_putc(&sb, ',');
-		hmkpm_sb_put_i32(&sb, pid);
-		first = false;
+		hmkpm_sb_put_u64(&sb, (uint64_t)snap.uids[i]);
 	}
 	hmkpm_sb_puts(&sb, "]\n");
 }
@@ -285,105 +440,171 @@ long hmkpm_fsnotify_ctl(const char *subcmd, char *out_buf, size_t out_cap)
 	}
 
 	if (hmkpm_streq(cmd, "global")) {
-		WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_GLOBAL);
-		smp_wmb();
+		hmkpm_fsnotify_lock();
+		(void)hmkpm_fsnotify_set_mode_locked(HMKPM_FSNOTIFY_GLOBAL);
+		hmkpm_fsnotify_unlock();
 		hmkpm_sb_puts(&sb, "fsnotify: mode=global\n");
 		return 0;
 	}
 
 	if (hmkpm_streq(cmd, "off")) {
-		WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_OFF);
-		smp_wmb();
+		hmkpm_fsnotify_lock();
+		(void)hmkpm_fsnotify_set_mode_locked(HMKPM_FSNOTIFY_OFF);
+		hmkpm_fsnotify_unlock();
 		hmkpm_sb_puts(&sb, "fsnotify: mode=off\n");
 		return 0;
 	}
 
-	if (hmkpm_streq(cmd, "pids")) {
-		if (!hmkpm_fsnotify_can_resolve_tgid()) {
-			hmkpm_sb_puts(&sb, "fsnotify: tgid_offset unavailable\n");
-			return -EOPNOTSUPP;
+	if (hmkpm_streq(cmd, "uids")) {
+		long rc;
+
+		hmkpm_fsnotify_lock();
+		rc = hmkpm_fsnotify_set_mode_locked(HMKPM_FSNOTIFY_CALLER_UIDS);
+		hmkpm_fsnotify_unlock();
+		if (rc != 0) {
+			hmkpm_sb_puts(&sb, "fsnotify: cred/uid offsets unavailable\n");
+			return rc;
 		}
-		WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_CALLER_PIDS);
-		smp_wmb();
-		hmkpm_sb_puts(&sb, "fsnotify: mode=pids\n");
+		hmkpm_sb_puts(&sb, "fsnotify: mode=uids\n");
 		return 0;
 	}
 
 	if (hmkpm_match_prefix_word(cmd, "add", &arg)) {
-		int32_t pid = 0;
-		int free_idx = -1;
-		unsigned int i;
+		uint32_t uid = HMKPM_FSNOTIFY_INVALID_UID;
+		bool already = false;
+		long rc;
 
-		if (hmkpm_parse_pos_pid(arg, &pid) != 0) {
-			hmkpm_sb_puts(&sb, "fsnotify: invalid pid\n");
+		if (hmkpm_parse_uid(arg, &uid) != 0) {
+			hmkpm_sb_puts(&sb, "fsnotify: invalid uid\n");
 			return -EINVAL;
 		}
 
-		for (i = 0; i < HMKPM_FSNOTIFY_MAX_PIDS; i++) {
-			int32_t cur = READ_ONCE(fsnotify_caller_pids[i]);
+		hmkpm_fsnotify_lock();
+		rc = hmkpm_fsnotify_add_uid_locked(uid, &already);
+		hmkpm_fsnotify_unlock();
 
-			if (cur == pid) {
-				hmkpm_sb_puts(&sb, "fsnotify: pid ");
-				hmkpm_sb_put_i32(&sb, pid);
-				hmkpm_sb_puts(&sb, " already in allowlist\n");
-				return 0;
-			}
-			if (cur <= 0 && free_idx < 0)
-				free_idx = (int)i;
-		}
-
-		if (free_idx < 0) {
+		if (rc == -ENOSPC) {
 			hmkpm_sb_puts(&sb, "fsnotify: allowlist full\n");
-			return -ENOSPC;
+			return rc;
+		}
+		if (rc != 0) {
+			hmkpm_sb_puts(&sb, "fsnotify: invalid uid\n");
+			return rc;
 		}
 
-		smp_wmb();
-		WRITE_ONCE(fsnotify_caller_pids[free_idx], pid);
-		smp_wmb();
-		hmkpm_sb_puts(&sb, "fsnotify: added pid ");
-		hmkpm_sb_put_i32(&sb, pid);
+		if (already) {
+			hmkpm_sb_puts(&sb, "fsnotify: uid ");
+			hmkpm_sb_put_u64(&sb, (uint64_t)uid);
+			hmkpm_sb_puts(&sb, " already in allowlist\n");
+			return 0;
+		}
+
+		hmkpm_sb_puts(&sb, "fsnotify: added uid ");
+		hmkpm_sb_put_u64(&sb, (uint64_t)uid);
 		hmkpm_sb_putc(&sb, '\n');
 		return 0;
 	}
 
 	if (hmkpm_match_prefix_word(cmd, "del", &arg)) {
-		int32_t pid = 0;
-		unsigned int i;
+		uint32_t uid = HMKPM_FSNOTIFY_INVALID_UID;
+		long rc;
 
-		if (hmkpm_parse_pos_pid(arg, &pid) != 0) {
-			hmkpm_sb_puts(&sb, "fsnotify: invalid pid\n");
+		if (hmkpm_parse_uid(arg, &uid) != 0) {
+			hmkpm_sb_puts(&sb, "fsnotify: invalid uid\n");
 			return -EINVAL;
 		}
 
-		for (i = 0; i < HMKPM_FSNOTIFY_MAX_PIDS; i++) {
-			if (READ_ONCE(fsnotify_caller_pids[i]) == pid) {
-				WRITE_ONCE(fsnotify_caller_pids[i], 0);
-				smp_wmb();
-				hmkpm_sb_puts(&sb, "fsnotify: removed pid ");
-				hmkpm_sb_put_i32(&sb, pid);
-				hmkpm_sb_putc(&sb, '\n');
-				return 0;
-			}
+		hmkpm_fsnotify_lock();
+		rc = hmkpm_fsnotify_del_uid_locked(uid);
+		hmkpm_fsnotify_unlock();
+
+		if (rc == 0) {
+			hmkpm_sb_puts(&sb, "fsnotify: removed uid ");
+			hmkpm_sb_put_u64(&sb, (uint64_t)uid);
+			hmkpm_sb_putc(&sb, '\n');
+			return 0;
 		}
 
-		hmkpm_sb_puts(&sb, "fsnotify: pid ");
-		hmkpm_sb_put_i32(&sb, pid);
+		hmkpm_sb_puts(&sb, "fsnotify: uid ");
+		hmkpm_sb_put_u64(&sb, (uint64_t)uid);
 		hmkpm_sb_puts(&sb, " not found\n");
-		return -ENOENT;
+		return rc;
 	}
 
 	if (hmkpm_streq(cmd, "clear")) {
-		unsigned int i;
-
-		for (i = 0; i < HMKPM_FSNOTIFY_MAX_PIDS; i++)
-			WRITE_ONCE(fsnotify_caller_pids[i], 0);
-		smp_wmb();
+		hmkpm_fsnotify_lock();
+		hmkpm_fsnotify_clear_uids_locked();
+		hmkpm_fsnotify_unlock();
 		hmkpm_sb_puts(&sb, "fsnotify: allowlist cleared\n");
 		return 0;
 	}
 
-	hmkpm_sb_puts(&sb, "fsnotify: unknown subcommand. Available: status | global | off | pids | add <pid> | del <pid> | clear\n");
+	hmkpm_sb_puts(&sb, "fsnotify: unknown subcommand. Available: status | global | off | uids | add <uid> | del <uid> | clear\n");
 	return -EINVAL;
+}
+
+void hmkpm_handle_fsnotify_ctl(hook_fargs3_t *args, void __user *user_ptr, uint64_t total_len)
+{
+	struct hmkpm_fsnotify_ctl req;
+	long rc = 0;
+
+	if (total_len < HMKPM_FSNOTIFY_CTL_SIZE) {
+		rc = -EINVAL;
+		goto out;
+	}
+
+	if (hmkpm_copy_from_user(&req, user_ptr, HMKPM_FSNOTIFY_CTL_SIZE) != 0) {
+		rc = -EFAULT;
+		goto out;
+	}
+
+	if (req.flags != 0) {
+		rc = -EINVAL;
+		goto out;
+	}
+
+	if (req.op != HMKPM_FSNOTIFY_OP_GET_STATUS && !READ_ONCE(fsnotify_hooked)) {
+		rc = -EOPNOTSUPP;
+		goto out;
+	}
+
+	hmkpm_fsnotify_lock();
+	switch (req.op) {
+	case HMKPM_FSNOTIFY_OP_GET_STATUS:
+		rc = 0;
+		break;
+	case HMKPM_FSNOTIFY_OP_SET_MODE:
+		rc = hmkpm_fsnotify_set_mode_locked(req.mode);
+		break;
+	case HMKPM_FSNOTIFY_OP_ADD_UID:
+		rc = hmkpm_fsnotify_add_uid_locked(req.uid, NULL);
+		break;
+	case HMKPM_FSNOTIFY_OP_DEL_UID:
+		rc = hmkpm_fsnotify_del_uid_locked(req.uid);
+		break;
+	case HMKPM_FSNOTIFY_OP_CLEAR_UIDS:
+		hmkpm_fsnotify_clear_uids_locked();
+		rc = 0;
+		break;
+	case HMKPM_FSNOTIFY_OP_SET_UIDS:
+		rc = hmkpm_fsnotify_set_uids_locked(req.uids, req.uid_count);
+		break;
+	default:
+		rc = -EINVAL;
+		break;
+	}
+
+	if (rc == 0)
+		hmkpm_fsnotify_snapshot_locked(&req);
+	hmkpm_fsnotify_unlock();
+
+	if (rc == 0) {
+		if (hmkpm_copy_to_user(user_ptr, &req, HMKPM_FSNOTIFY_CTL_SIZE) != 0)
+			rc = -EFAULT;
+	}
+
+out:
+	args->ret = (uint64_t)rc;
 }
 
 void hmkpm_fsnotify_init(void)
@@ -391,19 +612,18 @@ void hmkpm_fsnotify_init(void)
 	hook_err_t err;
 	unsigned int i;
 
-	for (i = 0; i < HMKPM_FSNOTIFY_MAX_PIDS; i++)
-		WRITE_ONCE(fsnotify_caller_pids[i], 0);
+	hmkpm_atomic_store_release(&fsnotify_ctl_lock, 0);
+	for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++)
+		WRITE_ONCE(fsnotify_caller_uids[i], HMKPM_FSNOTIFY_INVALID_UID);
 	WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_OFF);
 	WRITE_ONCE(fsnotify_hooked, false);
-	fsnotify_tgid_off = -1;
-	kf_fsnotify_task_pid_nr_ns = NULL;
+	fsnotify_cred_off = -1;
+	fsnotify_uid_off = -1;
 
 	if (kver < VERSION(5, 10, 0))
 		return;
 
 	hmkpm_fsnotify_resolve_offsets();
-	kf_fsnotify_task_pid_nr_ns =
-		(typeof(kf_fsnotify_task_pid_nr_ns))hmkpm_lookup_symbol("__task_pid_nr_ns");
 	fsnotify_addr = hmkpm_lookup_symbol("fsnotify");
 	if (!fsnotify_addr) {
 		hmkpm_info("fsnotify_addr not found, skipping fsnotify hook\n");
@@ -417,7 +637,7 @@ void hmkpm_fsnotify_init(void)
 	} else {
 		WRITE_ONCE(fsnotify_hooked, true);
 		smp_wmb();
-		WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_GLOBAL);
+		hmkpm_info("fsnotify: hook installed (initial mode=off)\n");
 	}
 }
 

@@ -18,7 +18,7 @@ KP_INCLUDE_DIRS := include patch/include linux/include linux/arch/arm64/include 
 INCLUDE_FLAGS := -Iinclude -Isrc -isystem $(KP_DIR) $(foreach dir,$(KP_INCLUDE_DIRS),-isystem $(KP_DIR)/$(dir))
 
 HEADERS := include/hmkpm_uapi.h src/hmkpm_internal.h
-objs := src/main.o src/sw_pan.o src/mmu.o src/io.o src/scan.o src/fsnotify_filter.o src/disasm_legacy.o
+objs := src/main.o src/sw_pan.o src/mmu.o src/vma.o src/io.o src/scan.o src/fsnotify_filter.o src/disasm_legacy.o
 
 all: hmkpm.kpm
 

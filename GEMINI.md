@@ -20,7 +20,7 @@ It provides kernel-space memory reading, writing, virtual-to-physical (`V2P`) tr
 
 - **Production target profile:**
   - **Modern Android GKI (`5.10–6.12`)** and **legacy OEM/non-GKI (`4.14–5.4`)**.
-  - Runtime: **APatch / KPM-Manager** with **KernelPatch `>= 0.13.9`** (required by `hook_syscalln_override` and KernelPatch BTF exports).
+  - Runtime: **APatch / KPM-Manager** with **KernelPatch `>= 0.13.9`** (required by `kp_kconfig_*`, KernelPatch BTF exports, and the `syscall_hook_dispatch_can_skip()` / `hook_syscalln_gated()` dispatcher API).
 - **Top priority:** **Stability and zero-panic** take precedence over any experimental feature or risky optimization.
 - **ABI & structure evolution policy:**
   - The author controls both the KPM module and the userspace client: **the protocol ABI (`include/hmkpm_uapi.h`, `__NR_getresuid`, magic codes, structs) may evolve freely** when needed (always keeping `HMKPM_VERSION_*`, `_Static_assert` checks, and feature flags up to date).
@@ -46,15 +46,16 @@ Agents must strictly respect the following boundaries:
 ```text
 HuntMemory-KPM/
 ├── include/
-│   └── hmkpm_uapi.h                     # Shared C11/C++17 userspace & kernel UAPI (v3.0.0)
+│   └── hmkpm_uapi.h                     # Shared C11/C++17 userspace & kernel UAPI (v3.1.0)
 ├── src/
 │   ├── hmkpm_internal.h                 # Internal kernel declarations, LL/SC atomics & helpers
 │   ├── main.c                           # KPM lifecycle, BTF mmap_lock resolution, syscall dispatch
 │   ├── sw_pan.c                         # Software PAN (CONFIG_ARM64_SW_TTBR0_PAN) & uaccess
 │   ├── mmu.c                            # TCR_EL1/MAIR_EL1 setup, pgt_walk_va() & ENUM_REGIONS
+│   ├── vma.c                            # Optional BTF-gated VMA / Maple Tree enumeration (ENUM_VMAS)
 │   ├── io.c                             # Single, Batch, V2P, READ_CHAIN I/O & ARM64 I-Cache sync
 │   ├── scan.c                           # In-kernel scanner (SCAN_KERNEL & SCAN_REFINE)
-│   ├── fsnotify_filter.c                # /proc fsnotify event filter (BTF, nofault & PID scoping)
+│   ├── fsnotify_filter.c                # /proc fsnotify event filter (BTF, nofault & caller-UID control)
 │   └── disasm_legacy.c                  # [Legacy/stabilized] ARM64 disassembler for mmap_sem (< 5.10)
 ├── Makefile                             # ARM64 cross-compile build -> single hmkpm.kpm (ld -r)
 ├── README.md                            # Public overview, build, and protocol documentation
@@ -98,22 +99,23 @@ HuntMemory-KPM/
 - **Kernel:** ARM64 Linux `4.14.0` up to `< 6.13.0`.
 - **Dynamically resolved symbols (`kallsyms_lookup_name` + `.cfi_jt` fallback):**
   - **Required:** `memstart_addr`, `__arch_copy_to_user`/`__copy_to_user`, `__arch_copy_from_user`/`__copy_from_user`, `find_task_by_vpid`, `get_task_mm`, `mmput`, `__rcu_read_lock`, `__rcu_read_unlock`, `copy_from_kernel_nofault`/`probe_kernel_read`, `copy_to_kernel_nofault`/`probe_kernel_write`.
-  - **Optional / fallback:** `high_memory` (fallback `~0ULL`), `__arch_clear_user`/`__clear_user`/`clear_user` (fallback `copy_to_user` zero loop), `_copy_from_user`/`_copy_to_user` (preferred under SW PAN), `down_read`/`up_read` (fallback *lockless* mode), `msleep`/`schedule` (unload drain), `__cond_resched`/`_cond_resched` (long-loop yielding), `reserved_pg_dir`/`reserved_ttbr0` + `kimage_voffset`, `kallsyms_lookup_size_offset`, `fsnotify` (`kver >= 5.10.0`), and KernelPatch BTF symbols (`kp_btf_available`, `kp_btf_member_offset`, `kp_btf_type_size`) via `symbol_lookup_name`.
+  - **Optional / fallback:** `high_memory` (fallback `~0ULL`), `__arch_clear_user`/`__clear_user`/`clear_user` (fallback `copy_to_user` zero loop), `_copy_from_user`/`_copy_to_user` (preferred under SW PAN), `down_read`/`up_read` (fallback *lockless* mode), `msleep`/`schedule` (unload drain), `__cond_resched`/`_cond_resched` (long-loop yielding), `reserved_pg_dir`/`reserved_ttbr0` + `kimage_voffset`, `kallsyms_lookup_size_offset`, `find_vma` + `d_path` (Layer 2 `ENUM_VMAS`), `fsnotify` (`kver >= 5.10.0`), and KernelPatch BTF symbols (`kp_btf_available`, `kp_btf_member_offset`, `kp_btf_type_size`, `kp_btf_find_type`, `kp_btf_type_info`, `kp_btf_member`, `kp_btf_skip_mod`) via `symbol_lookup_name`.
 
 ---
 
-## 6. Current Architecture (`v3.0.0`)
+## 6. Current Architecture (`v3.1.0`)
 
 | Module | File | Responsibility |
 | :--- | :--- | :--- |
-| **Shared UAPI** | `include/hmkpm_uapi.h` | Version (`3.0.0`), magics (`0x484D4B504D`..`+9`), feature flags, extended telemetry (`hmkpm_version_info` 80 B), scan/refine/chain/region structs, and C11/C++17 `_Static_assert` checks across all 14 ABI structs. |
-| **Internal Header** | `src/hmkpm_internal.h` | Cross-module declarations, inline ARM64 LL/SC atomics (`ldar`/`ldaxr`/`stlxr`), `hmkpm_memzero`, bounded `hmkpm_strbuf` formatting & command parsing, 1-entry `hmkpm_pt_cache` + cross-page `hmkpm_read_locked_cached()`, `nofault` wrappers, `hmkpm_cond_resched`, range & `TBI0` helpers. |
-| **Lifecycle & Dispatch** | `src/main.c` | `KPM_*` metadata, CFI-safe symbol lookup, BTF + disassembler/init_mm-validated GKI `mmap_lock` resolution with `mmap_lock_source` tracking, `__NR_getresuid` dispatcher (`+0..+9`) with unified `hmkpm_in_flight` tracking, `KPM_CTL0` (`enable`/`disable`/`status`/`toggle`/`info`/`diag`/`fsnotify` via `hmkpm_copy_to_user`), defensive `unhook_syscalln` + `sys_call_table`-gated `fp`/`inline` unwrap and cooperative drain in `KPM_EXIT`. |
+| **Shared UAPI** | `include/hmkpm_uapi.h` | Version (`3.1.0`), magics (`0x484D4B504D`..`+11`), feature flags, extended telemetry (`hmkpm_version_info` 80 B), scan/refine/chain/region/vma/fsnotify structs, and C11/C++17 `_Static_assert` checks across all 17 ABI structs. |
+| **Internal Header** | `src/hmkpm_internal.h` | Cross-module declarations, inline ARM64 LL/SC atomics (`ldar`/`ldaxr`/`stlxr`/`cmpxchg`/`stlr`), `hmkpm_memzero`, bounded `hmkpm_strbuf` formatting & command parsing, 1-entry `hmkpm_pt_cache` + cross-page `hmkpm_read_locked_cached()`, `nofault` wrappers, `hmkpm_cond_resched`, range & `TBI0` helpers. |
+| **Lifecycle & Dispatch** | `src/main.c` | `KPM_*` metadata, CFI-safe symbol lookup, BTF + disassembler/init_mm-validated GKI `mmap_lock` resolution with `mmap_lock_source` tracking, `__NR_getresuid` dispatcher (`+0..+11`) with unified `hmkpm_in_flight` tracking, `KPM_CTL0` (`enable`/`disable`/`status`/`toggle`/`info`/`diag`/`fsnotify` via `hmkpm_copy_to_user`), `syscall_hook_dispatch_can_skip()`-selected `hook_syscalln_gated()` / `hook_syscalln()` registration, matched `unhook_syscalln_gated()` / `unhook_syscalln()` unregistration, and cooperative drain in `KPM_EXIT`. |
 | **Software PAN** | `src/sw_pan.c` | Detects active SW PAN (`CONFIG_ARM64_SW_TTBR0_PAN` without active HW PAN), prefers kernel `_copy_from_user`/`_copy_to_user` (with `copy_from_user`/`copy_to_user` fallback), falls back to `kimage_voffset`-translated and zero-verified `reserved_pg_dir`/`reserved_ttbr0` swap, and reports `hmkpm_get_sw_pan_mode()`. |
 | **MMU & Page Walker** | `src/mmu.c` | Reads `TCR_EL1` and `MAIR_EL1` (Normal-memory attribute mask rejecting Device/MMIO), implements unified `pgt_walk_va()` with shared `pgt_decode_leaf()` (preserving leaf/subtree `span_size` on rejections), `pgt_pgtable_to_tkpa` / `pgt_pgtable_inspect` wrappers, and iterative `ENUM_REGIONS` (`hmkpm_handle_enum_regions`) with contiguous `R/W/X` coalescing and cursor pagination. |
+| **VMA Enumeration (Layer 2)** | `src/vma.c` | Optional BTF-gated VMA / Maple Tree enumeration (`ENUM_VMAS`, disabled in lockless mode). Uses `find_vma()` + BTF-validated `vm_area_struct`/`file`/`path` offsets + `d_path()` (plus `[heap]`/`[stack]` and BTF-type-verified `[anon:<name>]`), staging 3-entry chunks with `mmap_read_unlock` before user copies. |
 | **I/O, V2P & Chain Engine** | `src/io.c` | `pgt_rw_mm` (1024B stack bounce, `nofault` reads/writes, ARM64 `dc cvau`/`ic ialluis` sync on executable writes), coalesced `READ_BATCH` fast-path, chunked `READ/WRITE_BATCH` (32 entries, lockless `WRITE_BATCH` `-EOPNOTSUPP`), `V2P_BATCH`, and `READ_CHAIN` (`hmkpm_handle_read_chain` + `hmkpm_chain_exec_one` with signed offsets, `PTR32`, `DEREF_LAST`, and cross-page pointer reads). |
 | **Scanner & Refinement** | `src/scan.c` | `SCAN_KERNEL` (up to 4,096 ranges, `nofault` slices, O(1) empty-subtree skip, `EXACT`/`NEQ`/`RANGE`/`NOT_RANGE`/`MASK`, `WITH_VALUES` pairs, `RESUME` cursor pagination, `NaN` rejection, default early-stop + `COUNT_ALL` truncation cursor) and `SCAN_REFINE` (up to 1,048,576 candidates, *in-place* compaction, value & delta ops). |
-| **`/proc` Event Filter** | `src/fsnotify_filter.c` | On kernels `>= 5.10.0`, resolves `inode.i_sb` and `super_block.s_magic` via BTF (GKI fallback), hooks `fsnotify` (`hook_wrap7`) with `hmkpm_in_flight` tracking, filters `PROC_SUPER_MAGIC` (`0x9fa0`) inodes via `nofault` reads, and supports runtime `global`/`off`/`pids` (8-entry TGID allowlist via `tgid_offset` or `__task_pid_nr_ns` fallback) control. |
+| **`/proc` Event Filter** | `src/fsnotify_filter.c` | On kernels `>= 5.10.0`, resolves `inode.i_sb`, `super_block.s_magic`, `task_struct.cred`, and `cred.uid` via KernelPatch offset structs / BTF (GKI fallback), hooks `fsnotify` (`hook_wrap7`) with `hmkpm_in_flight` tracking starting in `off` mode, filters `PROC_SUPER_MAGIC` (`0x9fa0`) inodes via `nofault` reads, and supports runtime `off`/`global`/`uids` (16-entry caller-UID allowlist with `0xFFFFFFFF` sentinel) control via both `KPM_CTL0` and `HMKPM_MAGIC_FSNOTIFY_CTL`. |
 | **ARM64 Disassembler** | `src/disasm_legacy.c` | *[Legacy/stabilized]* For `< 5.10` kernels, decodes 24 candidate functions (LSE/LL-SC atomics and branches to 37 lock symbols) using backward register tracking and consensus voting. |
 
 ---
@@ -126,8 +128,9 @@ HuntMemory-KPM/
 3. Resolves required and optional `kfunc` symbols (including `copy_from_kernel_nofault`/`probe_kernel_read`, `copy_to_kernel_nofault`/`probe_kernel_write`, `msleep`, `schedule`, `_cond_resched`); aborts early if any required symbol is missing.
 4. `hmkpm_sw_pan_init()`: runs after `nofault` helpers and paging geometry are initialized.
 5. `get_mm_mmap_lock_offset()`: uses BTF (`mm_struct->mmap_lock`) → disassembler cross-check (`find_mm_mmap_sem_offset()`) / `init_mm` `rw_semaphore` layout validation (`hmkpm_validate_init_mm_rwsem()`) for `>= 5.10`, or `find_mm_mmap_sem_offset()` for `< 5.10`. On failure or missing `down_read`/`up_read`, enables **lockless mode** (`mmap_lock_sem_offset = -1`, writes disabled).
-6. `hmkpm_fsnotify_init()`: resolves BTF/GKI offsets plus optional `__task_pid_nr_ns` fallback and installs `fsnotify` hook on `kver >= 5.10.0`.
-7. Installs `__NR_getresuid` hook via `hook_syscalln_override` (rolls back `hmkpm_fsnotify_exit()` and drains `hmkpm_in_flight` on failure).
+6. `hmkpm_vma_init()`: when not in lockless mode, validates BTF `vm_area_struct`/`file`/`path` offsets (plus optional BTF-type-verified `anon_vma_name` and `mm_struct` heap/stack offsets) and resolves `find_vma` + `d_path`.
+7. `hmkpm_fsnotify_init()`: resolves BTF/GKI/offset-struct offsets (`inode.i_sb`, `super_block.s_magic`, `task_struct.cred`, `cred.uid`) and installs the `fsnotify` hook on `kver >= 5.10.0` in initial `off` mode.
+8. Registers `__NR_getresuid` hook via `hook_syscalln_gated()` when `syscall_hook_dispatch_can_skip()` is non-zero or `hook_syscalln()` otherwise (rolls back `hmkpm_fsnotify_exit()` and drains `hmkpm_in_flight` on failure).
 
 ### 7.2 Userspace → Kernel Request (`__NR_getresuid`)
 ```text
@@ -147,6 +150,8 @@ hmkpm_handle()
    ├─ READ_CHAIN             ──► hmkpm_handle_read_chain()  ──► RCU/mm ──► chunk(16) ──► hmkpm_chain_exec_one()
    ├─ SCAN_REFINE            ──► hmkpm_handle_scan_refine() ──► RCU/mm ──► 256B chunks + in-place compaction
    ├─ ENUM_REGIONS           ──► hmkpm_handle_enum_regions()──► RCU/mm ──► iterative HW PT walk + coalescing
+   ├─ ENUM_VMAS              ──► hmkpm_handle_enum_vmas()   ──► RCU/mm ──► BTF-gated find_vma() + d_path()
+   ├─ FSNOTIFY_CTL           ──► hmkpm_handle_fsnotify_ctl()──► fsnotify_ctl_lock ──► mode / caller-UID allowlist
    └─ out_leave: hmkpm_atomic_add_return(&hmkpm_in_flight, -1)
 ```
 
@@ -178,7 +183,9 @@ hmkpm_handle()
 
 ## 9. Roadmap Status
 
+### Completed (`v3.1.0`)
+- **B3 (Layer 2):** Optional BTF-gated VMA/Maple Tree enumeration with file/module naming (`src/vma.c`, `HMKPM_MAGIC_ENUM_VMAS`).
+- **`/proc` fsnotify Caller-UID Scoping & Syscall Control:** Replaced caller-PID allowlist scoping with 16-entry caller-UID allowlist scoping (initial `off` mode, `nofault` `cred->uid` lookup), managed via both `KPM_CTL0` and `HMKPM_MAGIC_FSNOTIFY_CTL`.
+
 ### Future — Optional Post-Verification Extensions
-- **B3 (Layer 2):** Optional BTF-gated VMA/Maple Tree lookup for file/module region naming.
-- **B5:** Optional COW-safe write mode (`access_process_vm` outside `mmap_lock`) for read-only `MAP_PRIVATE` pages.
 - **B6 (Extended):** Multi-predicate struct pattern matching in `SCAN_KERNEL`.

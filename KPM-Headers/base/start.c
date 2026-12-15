@@ -154,7 +154,7 @@ int kallsyms_on_each_match_symbol(int (*fn)(void *, unsigned long), const char *
         return kernel_kallsyms_on_each_match_symbol(fn, name, data);
     }
     if (unlikely(!kallsyms_on_each_symbol)) return 0;
-    if (kver <= VERSION(6, 1, 0)) {
+    if (kver < VERSION(6, 2, 0)) {
         return kallsyms_on_each_symbol(kallsyms_on_each_match_symbol_cb, &ctx);
     }
     kallsyms_on_each_symbol_nomod_t kallsyms_on_each_symbol_nomod =
@@ -163,15 +163,15 @@ int kallsyms_on_each_match_symbol(int (*fn)(void *, unsigned long), const char *
 }
 KP_EXPORT_SYMBOL(kallsyms_on_each_match_symbol);
 
-static bool suffix_contains_cfi(const char *suffix)
+static bool suffix_has_token(const char *suffix, const char *tok, size_t tok_len)
 {
-    size_t i;
-
-    for (i = 0; suffix[i]; i++) {
-        if (suffix[i] == 'c' && suffix[i + 1] == 'f' && suffix[i + 2] == 'i' &&
-            (i == 0 || suffix[i - 1] == '.' || suffix[i - 1] == '$') &&
-            (!suffix[i + 3] || suffix[i + 3] == '.' || suffix[i + 3] == '$'))
-            return true;
+    for (size_t i = 0; suffix[i]; i++) {
+        if ((i == 0 || suffix[i - 1] == '.' || suffix[i - 1] == '$')) {
+            size_t j = 0;
+            while (j < tok_len && suffix[i + j] == tok[j]) j++;
+            if (j == tok_len && (!suffix[i + j] || suffix[i + j] == '.' || suffix[i + j] == '$'))
+                return true;
+        }
     }
     return false;
 }
@@ -184,7 +184,13 @@ static bool symbol_has_compiler_suffix(const char *name, const char *base)
         if (name[i] != base[i]) return false;
     }
     if (!(name[i] == '.' || name[i] == '$') || !name[i + 1]) return false;
-    if (suffix_contains_cfi(name + i + 1)) return false; /* skip .cfi_jt stubs */
+    const char *suffix = name + i + 1;
+    /* Reject static data / instrumentation suffixes (._alloc_tag, .__warned,
+     * .__key, .__func__, etc.), CFI jump-table stubs, and non-entry split blocks. */
+    if (suffix[0] == '_') return false;
+    if (suffix_has_token(suffix, "cfi", 3)) return false;
+    if (suffix_has_token(suffix, "cold", 4)) return false;
+    if (suffix_has_token(suffix, "part", 4)) return false;
     return true;
 }
 
@@ -221,7 +227,7 @@ unsigned long kallsyms_lookup_name_by_suffix(const char *name){
     lookup.base = name;
     lookup.addr = 0;
 
-    if (kver <= VERSION(6, 1, 0)) {
+    if (kver < VERSION(6, 2, 0)) {
         kallsyms_on_each_symbol(lookup_suffix_cb, &lookup);
     } else {
         typedef int (*kallsyms_on_each_symbol_nomod_t)(int (*fn)(void *, const char *, unsigned long), void *data);
@@ -526,13 +532,17 @@ void restore_map()
     uint64_t end = start + start_preset.map_backup_len;
     log_boot("Restore: %llx, %llx\n", start, end);
 
-    for (uint64_t i = start; i < align_ceil(end, page_size); i += page_size) {
+    /* The anchor need not be page-aligned. Never write into the next page
+     * before making that page writable; GKI 6.18 maps text read-only. */
+    for (uint64_t i = align_floor(start, page_size); i < end; i += page_size) {
         uint64_t *pte = pgtable_entry_kernel(i);
         uint64_t orig = *pte;
         *pte = (orig | PTE_DBM) & ~PTE_RDONLY;
         flush_tlb_kernel_page(i);
-        for (uint64_t j = i; j >= start && j < end && j < i + page_size; j += 8) {
-            *(uint64_t *)j = *(uint64_t *)(start_preset.map_backup + (j - start));
+        uint64_t copy_start = i > start ? i : start;
+        uint64_t copy_end = i + page_size < end ? i + page_size : end;
+        for (uint64_t j = copy_start; j + 4 <= copy_end; j += 4) {
+            *(uint32_t *)j = *(uint32_t *)(start_preset.map_backup + (j - start));
         }
         *pte = orig;
         flush_tlb_kernel_page(i);

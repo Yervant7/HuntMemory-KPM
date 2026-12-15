@@ -2,7 +2,7 @@
 /*
  * Copyright (c) 2026 Yervant7
  *
- * HuntMemory-KPM (HMKPM) Userspace / Kernel Shared Protocol UAPI (v3.0.0)
+ * HuntMemory-KPM (HMKPM) Userspace / Kernel Shared Protocol UAPI (v3.1.0)
  *
  * Channel: __NR_getresuid dispatched when arg0 matches a valid HMKPM magic:
  *
@@ -21,6 +21,8 @@
  *   Scan Refine: [ hmkpm_refine_hdr (48B) |
  *                  items (uint64_t[count] or hmkpm_scan_val_match[count]) ]
  *   Enum Region: [ hmkpm_enum_hdr (40B) | hmkpm_region_entry[max_regions] ]
+ *   Enum VMAs:   [ hmkpm_vma_hdr (40B) | hmkpm_vma_entry[max_entries] ]
+ *   Fsnotify:    [ hmkpm_fsnotify_ctl (88B) ]
  */
 
 #ifndef _HMKPM_UAPI_H_
@@ -34,12 +36,12 @@ extern "C" {
 
 /* Version Information */
 #define HMKPM_VERSION_MAJOR		3
-#define HMKPM_VERSION_MINOR		0
+#define HMKPM_VERSION_MINOR		1
 #define HMKPM_VERSION_PATCH		0
 #define HMKPM_VERSION_CODE		(((uint32_t)HMKPM_VERSION_MAJOR << 16) | \
 					 ((uint32_t)HMKPM_VERSION_MINOR << 8) | \
 					 ((uint32_t)HMKPM_VERSION_PATCH))
-#define HMKPM_VERSION_STR		"3.0.0"
+#define HMKPM_VERSION_STR		"3.1.0"
 
 /* Protocol Magic Codes */
 #define HMKPM_MAGIC			0x484D4B504DULL /* "HMKPM" */
@@ -52,7 +54,9 @@ extern "C" {
 #define HMKPM_MAGIC_READ_CHAIN		(HMKPM_MAGIC + 7)
 #define HMKPM_MAGIC_SCAN_REFINE		(HMKPM_MAGIC + 8)
 #define HMKPM_MAGIC_ENUM_REGIONS	(HMKPM_MAGIC + 9)
-#define HMKPM_MAGIC_MAX			HMKPM_MAGIC_ENUM_REGIONS
+#define HMKPM_MAGIC_ENUM_VMAS		(HMKPM_MAGIC + 10)
+#define HMKPM_MAGIC_FSNOTIFY_CTL	(HMKPM_MAGIC + 11)
+#define HMKPM_MAGIC_MAX			HMKPM_MAGIC_FSNOTIFY_CTL
 
 /* Feature Flags */
 #define HMKPM_FEATURE_READ		(1ULL << 0)
@@ -67,6 +71,8 @@ extern "C" {
 #define HMKPM_FEATURE_ENUM_REGIONS	(1ULL << 9)
 #define HMKPM_FEATURE_SCAN_EXT		(1ULL << 10)
 #define HMKPM_FEATURE_FSNOTIFY_FILTER	(1ULL << 11)
+#define HMKPM_FEATURE_ENUM_VMAS		(1ULL << 12)
+#define HMKPM_FEATURE_FSNOTIFY_CTL	(1ULL << 13)
 #define HMKPM_ALL_FEATURES		(HMKPM_FEATURE_READ | HMKPM_FEATURE_WRITE | \
 					 HMKPM_FEATURE_READ_BATCH | HMKPM_FEATURE_WRITE_BATCH | \
 					 HMKPM_FEATURE_V2P_BATCH | HMKPM_FEATURE_SCAN_KERNEL | \
@@ -90,7 +96,7 @@ enum hmkpm_sw_pan_mode {
 enum hmkpm_fsnotify_mode {
 	HMKPM_FSNOTIFY_OFF		= 0,
 	HMKPM_FSNOTIFY_GLOBAL		= 1,
-	HMKPM_FSNOTIFY_CALLER_PIDS	= 2,
+	HMKPM_FSNOTIFY_CALLER_UIDS	= 2,
 };
 
 /* Transfer & Batch Limits */
@@ -198,13 +204,48 @@ enum hmkpm_refine_op {
 
 #define HMKPM_MAX_ENUM_REGIONS		16384U
 
+/* VMA Enumeration (Layer 2, BTF-Gated) Flags & Limits */
+#define HMKPM_VMA_FLAG_READ		(1U << 0)
+#define HMKPM_VMA_FLAG_WRITE		(1U << 1)
+#define HMKPM_VMA_FLAG_EXEC		(1U << 2)
+#define HMKPM_VMA_FLAG_SHARED		(1U << 3)
+#define HMKPM_VMA_FLAG_FILE_BACKED	(1U << 4)
+#define HMKPM_VMA_FLAG_ANON_NAMED	(1U << 5)
+#define HMKPM_VMA_FLAG_SPECIAL		(1U << 6)
+#define HMKPM_VMA_FLAG_NAME_TRUNCATED	(1U << 7)
+
+#define HMKPM_ENUM_VMA_FLAG_WRITABLE_ONLY	(1U << 0)
+#define HMKPM_ENUM_VMA_FLAG_EXEC_ONLY		(1U << 1)
+#define HMKPM_ENUM_VMA_FLAG_FILE_ONLY		(1U << 2)
+#define HMKPM_ENUM_VMA_FLAG_ANON_ONLY		(1U << 3)
+#define HMKPM_ENUM_VMA_FLAGS_MASK		(HMKPM_ENUM_VMA_FLAG_WRITABLE_ONLY | \
+						 HMKPM_ENUM_VMA_FLAG_EXEC_ONLY | \
+						 HMKPM_ENUM_VMA_FLAG_FILE_ONLY | \
+						 HMKPM_ENUM_VMA_FLAG_ANON_ONLY)
+
+#define HMKPM_MAX_ENUM_VMAS		8192U
+#define HMKPM_VMA_NAME_MAX		256U
+
+/* /proc fsnotify Filter Control Operations & Limits */
+enum hmkpm_fsnotify_op {
+	HMKPM_FSNOTIFY_OP_GET_STATUS	= 0,
+	HMKPM_FSNOTIFY_OP_SET_MODE	= 1,
+	HMKPM_FSNOTIFY_OP_ADD_UID	= 2,
+	HMKPM_FSNOTIFY_OP_DEL_UID	= 3,
+	HMKPM_FSNOTIFY_OP_CLEAR_UIDS	= 4,
+	HMKPM_FSNOTIFY_OP_SET_UIDS	= 5,
+};
+
+#define HMKPM_FSNOTIFY_MAX_UIDS		16U
+#define HMKPM_FSNOTIFY_INVALID_UID	0xFFFFFFFFU
+
 /* Probe & Version Information (80 bytes) */
 struct hmkpm_version_info {
 	uint64_t magic;            /* HMKPM_MAGIC */
 	uint32_t struct_size;      /* sizeof(struct hmkpm_version_info) == 80 */
 	uint32_t version_code;     /* (major << 16) | (minor << 8) | patch */
 	uint16_t version_major;    /* e.g. 3 */
-	uint16_t version_minor;    /* e.g. 0 */
+	uint16_t version_minor;    /* e.g. 1 */
 	uint16_t version_patch;    /* e.g. 0 */
 	uint8_t  is_lockless;      /* 1 if running in lockless mode, 0 otherwise */
 	uint8_t  lock_source;      /* enum hmkpm_lock_source */
@@ -217,7 +258,7 @@ struct hmkpm_version_info {
 	uint8_t  fsnotify_mode;    /* enum hmkpm_fsnotify_mode */
 	uint64_t features;         /* Active HMKPM_FEATURE_* bitmask */
 	uint64_t reserved[2];      /* Reserved for future telemetry (zeroed) */
-	char     version_str[16];  /* NUL-terminated version string (e.g. "3.0.0") */
+	char     version_str[16];  /* NUL-terminated version string (e.g. "3.1.0") */
 };
 
 /* Single Request Header (24 bytes) */
@@ -358,6 +399,38 @@ struct hmkpm_region_entry {
 	uint32_t _pad;
 };
 
+/* VMA Enumeration (Layer 2) Header (40 bytes) & Entry (288 bytes) */
+struct hmkpm_vma_hdr {
+	int32_t  pid;
+	uint32_t flags;         /* HMKPM_ENUM_VMA_FLAG_* */
+	uint64_t start_va;      /* Input: inclusive start VA (0 = beginning) */
+	uint64_t end_va;        /* Input: exclusive end VA (0 = full user VA space) */
+	uint32_t max_entries;   /* Input: capacity of trailing hmkpm_vma_entry array */
+	uint32_t entries_found; /* Output: number of entries written */
+	uint64_t next_va;       /* Output: next cursor VA (0 when enumeration complete) */
+};
+
+struct hmkpm_vma_entry {
+	uint64_t start_va;
+	uint64_t end_va;
+	uint64_t file_offset;   /* vm_pgoff << page_shift for file-backed VMAs, else 0 */
+	uint32_t flags;         /* HMKPM_VMA_FLAG_* */
+	uint16_t name_len;      /* Length of NUL-terminated string in name[] (excluding NUL) */
+	uint16_t _pad;
+	char     name[HMKPM_VMA_NAME_MAX]; /* Path, "[heap]", "[stack]", "[anon:<name>]", or "" */
+};
+
+/* /proc fsnotify Filter Control Payload (88 bytes) */
+struct hmkpm_fsnotify_ctl {
+	uint32_t op;         /* Input: enum hmkpm_fsnotify_op */
+	uint32_t mode;       /* In (SET_MODE) / Out (all ops): enum hmkpm_fsnotify_mode */
+	uint32_t uid;        /* Input (ADD_UID / DEL_UID): caller UID */
+	uint32_t uid_count;  /* In (SET_UIDS) / Out (all ops): active allowlist count */
+	uint32_t hooked;     /* Output: 1 if fsnotify hook installed, 0 otherwise */
+	uint32_t flags;      /* Input: reserved (must be 0) */
+	uint32_t uids[HMKPM_FSNOTIFY_MAX_UIDS]; /* In (SET_UIDS) / Out (all ops): packed UIDs */
+};
+
 #define HMKPM_REQ_SIZE			((uint64_t)sizeof(struct hmkpm_req))
 #define HMKPM_BATCH_HDR_SIZE		((uint64_t)sizeof(struct hmkpm_batch_hdr))
 #define HMKPM_BATCH_ENTRY_SIZE		((uint64_t)sizeof(struct hmkpm_batch_entry))
@@ -371,6 +444,9 @@ struct hmkpm_region_entry {
 #define HMKPM_REFINE_HDR_SIZE		((uint64_t)sizeof(struct hmkpm_refine_hdr))
 #define HMKPM_ENUM_HDR_SIZE		((uint64_t)sizeof(struct hmkpm_enum_hdr))
 #define HMKPM_REGION_ENTRY_SIZE		((uint64_t)sizeof(struct hmkpm_region_entry))
+#define HMKPM_VMA_HDR_SIZE		((uint64_t)sizeof(struct hmkpm_vma_hdr))
+#define HMKPM_VMA_ENTRY_SIZE		((uint64_t)sizeof(struct hmkpm_vma_entry))
+#define HMKPM_FSNOTIFY_CTL_SIZE		((uint64_t)sizeof(struct hmkpm_fsnotify_ctl))
 
 #if defined(__cplusplus) && (__cplusplus >= 201103L)
 #define HMKPM_STATIC_ASSERT(cond, msg)	static_assert(cond, msg)
@@ -394,6 +470,9 @@ HMKPM_STATIC_ASSERT(sizeof(struct hmkpm_chain_req) == 32, "hmkpm_chain_req size 
 HMKPM_STATIC_ASSERT(sizeof(struct hmkpm_refine_hdr) == 48, "hmkpm_refine_hdr size mismatch");
 HMKPM_STATIC_ASSERT(sizeof(struct hmkpm_enum_hdr) == 40, "hmkpm_enum_hdr size mismatch");
 HMKPM_STATIC_ASSERT(sizeof(struct hmkpm_region_entry) == 24, "hmkpm_region_entry size mismatch");
+HMKPM_STATIC_ASSERT(sizeof(struct hmkpm_vma_hdr) == 40, "hmkpm_vma_hdr size mismatch");
+HMKPM_STATIC_ASSERT(sizeof(struct hmkpm_vma_entry) == 288, "hmkpm_vma_entry size mismatch");
+HMKPM_STATIC_ASSERT(sizeof(struct hmkpm_fsnotify_ctl) == 88, "hmkpm_fsnotify_ctl size mismatch");
 
 #ifdef __cplusplus
 }

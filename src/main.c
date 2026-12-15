@@ -21,6 +21,7 @@ volatile int hmkpm_in_flight = 0;
 
 /* Local lifecycle state */
 static bool syscall_hooked = false;
+static bool syscall_hooked_gated = false;
 static uint8_t mmap_lock_source = HMKPM_LOCK_SRC_LOCKLESS;
 
 /* Dynamically resolved kernel functions & variables */
@@ -239,6 +240,16 @@ static void hmkpm_handle(hook_fargs3_t *args, void *udata)
 		goto out_leave;
 	}
 
+	if (magic == HMKPM_MAGIC_ENUM_VMAS) {
+		hmkpm_handle_enum_vmas(args, user_ptr, total_len);
+		goto out_leave;
+	}
+
+	if (magic == HMKPM_MAGIC_FSNOTIFY_CTL) {
+		hmkpm_handle_fsnotify_ctl(args, user_ptr, total_len);
+		goto out_leave;
+	}
+
 	args->ret = (uint64_t)(long)-EINVAL;
 
 out_leave:
@@ -452,6 +463,33 @@ static void hmkpm_drain_in_flight(void)
 		hmkpm_warn("in-flight drain timed out with %d active request(s)\n", remaining);
 }
 
+static hook_err_t hmkpm_hook_getresuid(void)
+{
+	hook_err_t err;
+
+	syscall_hooked = false;
+	syscall_hooked_gated = false;
+
+	/*
+	 * Route through the gated global dispatcher when invoke_syscall
+	 * granularity is active (skip_origin supported); otherwise use the
+	 * direct per-syscall hook_syscalln() path.
+	 */
+	if (syscall_hook_dispatch_can_skip()) {
+		err = hook_syscalln_gated(__NR_getresuid, 3, hmkpm_handle, 0, 0);
+		if (!err) {
+			syscall_hooked = true;
+			syscall_hooked_gated = true;
+		}
+		return err;
+	}
+
+	err = hook_syscalln(__NR_getresuid, 3, hmkpm_handle, 0, 0);
+	if (!err)
+		syscall_hooked = true;
+	return err;
+}
+
 static long module_init_handler(const char *args, const char *event, void *__user reserved)
 {
 	bool init_error = false;
@@ -561,9 +599,10 @@ static long module_init_handler(const char *args, const char *event, void *__use
 		mmap_lock_source = HMKPM_LOCK_SRC_LOCKLESS;
 	}
 
+	hmkpm_vma_init();
 	hmkpm_fsnotify_init();
 
-	err = hook_syscalln_override(__NR_getresuid, 3, hmkpm_handle, 0, 0);
+	err = hmkpm_hook_getresuid();
 	if (err) {
 		hmkpm_error("install hook error: %d\n", err);
 		WRITE_ONCE(module_exiting, true);
@@ -572,7 +611,6 @@ static long module_init_handler(const char *args, const char *event, void *__use
 		hmkpm_drain_in_flight();
 		return -ENOENT;
 	}
-	syscall_hooked = true;
 
 	hmkpm_info("module v%s loaded successfully\n", HMKPM_VERSION_STR);
 	return 0;
@@ -636,6 +674,8 @@ static void hmkpm_format_info(char *buf, size_t cap)
 	hmkpm_sb_puts(&sb, hmkpm_sw_pan_str(sw_pan));
 	hmkpm_sb_puts(&sb, " fsnotify=");
 	hmkpm_sb_puts(&sb, hmkpm_fsnotify_mode_name(fsn));
+	hmkpm_sb_puts(&sb, " vma=");
+	hmkpm_sb_puts(&sb, hmkpm_vma_backend_name());
 	hmkpm_sb_putc(&sb, '\n');
 }
 
@@ -715,26 +755,18 @@ static long module_control_handler(const char *args, char __user *out_msg, int o
 	return ret;
 }
 
-extern uintptr_t *sys_call_table;
-
 static void hmkpm_unhook_getresuid(void)
 {
 	if (!syscall_hooked)
 		return;
 
-	unhook_syscalln(__NR_getresuid, (void *)hmkpm_handle, 0);
-	if (syscall_hook_global_enabled()) {
-		/*
-		 * Mirror hook_syscalln_override() fallback selection when the global
-		 * dispatcher is attached at el0_svc_common entry: use fp_unwrap when
-		 * sys_call_table is present, or inline_unwrap only when absent.
-		 */
-		if (sys_call_table)
-			fp_unwrap_syscalln(__NR_getresuid, 0, (void *)hmkpm_handle, 0);
-		else
-			inline_unwrap_syscalln(__NR_getresuid, 0, (void *)hmkpm_handle, 0);
-	}
+	if (syscall_hooked_gated)
+		unhook_syscalln_gated(__NR_getresuid, (void *)hmkpm_handle, 0);
+	else
+		unhook_syscalln(__NR_getresuid, (void *)hmkpm_handle, 0);
+
 	syscall_hooked = false;
+	syscall_hooked_gated = false;
 }
 
 static long module_cleanup_handler(void *__user reserved)
