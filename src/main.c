@@ -13,11 +13,13 @@ KPM_LICENSE("GPL v2");
 KPM_AUTHOR("Yervant7");
 KPM_DESCRIPTION("KernelPatch Module (KPM) HMKPM");
 
-/* Shared module runtime state */
+/* Shared read-mostly module runtime state */
 bool hook_active = true;
 bool module_exiting = false;
 int mmap_lock_sem_offset = -1;
-volatile int hmkpm_in_flight = 0;
+
+/* Write-heavy syscall in-flight counter isolated on its own 128-byte cache line */
+struct hmkpm_aligned_atomic hmkpm_in_flight;
 
 /* Local lifecycle state */
 static bool syscall_hooked = false;
@@ -111,19 +113,23 @@ static void hmkpm_handle(hook_fargs3_t *args, void *udata)
 {
 	void __user *user_ptr;
 	uint64_t total_len;
-	uint64_t magic = syscall_argn(args, 0);
-	uid_t uid;
+	uint64_t magic;
 
 	(void)udata;
 
+	/*
+	 * Check privilege before inspecting arg0 or hook_active so non-root
+	 * callers observe uniform latency regardless of arg0 value or module
+	 * active state (especially on the hook_syscalln() fallback path).
+	 */
+	if (likely(current_uid() != 0))
+		return;
+
+	magic = syscall_argn(args, 0);
 	if (likely(!is_hmkpm_magic(magic)))
 		return;
 
 	if (unlikely(READ_ONCE(module_exiting)) || !READ_ONCE(hook_active))
-		return;
-
-	uid = current_uid();
-	if (uid != 0)
 		return;
 
 	/*
@@ -434,31 +440,36 @@ static int get_mm_mmap_lock_offset(void)
 #define HMKPM_UNLOAD_GRACE_MS		10U
 #define HMKPM_UNLOAD_SPIN_LIMIT		1000000U
 
+static inline int hmkpm_total_in_flight(void)
+{
+	return hmkpm_atomic_read(&hmkpm_in_flight.count) + hmkpm_fsnotify_in_flight_sum();
+}
+
 static void hmkpm_drain_in_flight(void)
 {
 	unsigned int waited = 0;
 	int remaining;
 
 	if (kf_msleep) {
-		while (hmkpm_atomic_read(&hmkpm_in_flight) > 0 && waited < HMKPM_UNLOAD_DRAIN_MS) {
+		while (hmkpm_total_in_flight() > 0 && waited < HMKPM_UNLOAD_DRAIN_MS) {
 			kfunc(msleep)(1);
 			waited++;
 		}
 		/* Brief grace window for non-sleeping hook prologues (e.g. fsnotify / fast-path) */
 		kfunc(msleep)(HMKPM_UNLOAD_GRACE_MS);
 	} else if (kf_schedule) {
-		while (hmkpm_atomic_read(&hmkpm_in_flight) > 0 && waited < HMKPM_UNLOAD_SPIN_LIMIT) {
+		while (hmkpm_total_in_flight() > 0 && waited < HMKPM_UNLOAD_SPIN_LIMIT) {
 			kfunc(schedule)();
 			waited++;
 		}
 	} else {
-		while (hmkpm_atomic_read(&hmkpm_in_flight) > 0 && waited < HMKPM_UNLOAD_SPIN_LIMIT) {
+		while (hmkpm_total_in_flight() > 0 && waited < HMKPM_UNLOAD_SPIN_LIMIT) {
 			hmkpm_cpu_relax();
 			waited++;
 		}
 	}
 
-	remaining = hmkpm_atomic_read(&hmkpm_in_flight);
+	remaining = hmkpm_total_in_flight();
 	if (remaining > 0)
 		hmkpm_warn("in-flight drain timed out with %d active request(s)\n", remaining);
 }

@@ -439,19 +439,22 @@ static __noinline int hmkpm_scan_flush_matches(struct mm_struct *mm,
 					     uint32_t *match_chunk_count,
 					     uint64_t total_matches_before_inc,
 					     uint32_t chunk_cap,
-					     bool with_values)
+					     bool with_values,
+					     bool lock_held)
 {
 	uint64_t write_idx = total_matches_before_inc - chunk_cap + 1;
 	size_t elem_sz = with_values ? HMKPM_SCAN_VAL_MATCH_SIZE : sizeof(uint64_t);
 	void __user *dst = (void __user *)((uint8_t __user *)user_matches_ptr + write_idx * elem_sz);
 	unsigned long not_copied;
 
-	hmkpm_mmap_read_unlock(mm);
+	if (lock_held)
+		hmkpm_mmap_read_unlock(mm);
 	not_copied = hmkpm_copy_to_user(dst, chunk, (unsigned long)chunk_cap * elem_sz);
 	if (not_copied != 0)
 		return -EFAULT;
 
-	hmkpm_mmap_read_lock(mm);
+	if (lock_held)
+		hmkpm_mmap_read_lock(mm);
 	*match_chunk_count = 0;
 	return 0;
 }
@@ -520,6 +523,7 @@ static inline int hmkpm_scan_record_match(struct mm_struct *mm,
 					  uint32_t chunk_cap,
 					  bool with_values,
 					  bool stop_on_max,
+					  bool lock_held,
 					  uint64_t match_va,
 					  const void *val_ptr,
 					  uint8_t type,
@@ -545,10 +549,11 @@ static inline int hmkpm_scan_record_match(struct mm_struct *mm,
 		if (*match_chunk_count == chunk_cap) {
 			int rc = hmkpm_scan_flush_matches(mm, user_matches_ptr, chunk,
 							  match_chunk_count, *total_matches,
-							  chunk_cap, with_values);
+							  chunk_cap, with_values, lock_held);
 			if (rc != 0)
 				return rc;
-			*need_retranslate = true;
+			if (lock_held)
+				*need_retranslate = true;
 		}
 	} else if (!stop_on_max && max_matches > 0 &&
 		   *total_matches == (uint64_t)max_matches) {
@@ -605,6 +610,8 @@ void hmkpm_handle_scan_kernel(hook_fargs3_t *args, void __user *user_ptr, uint64
 	uint32_t out_scan_status = HMKPM_SCAN_STATUS_COMPLETE;
 	bool with_values;
 	bool is_resume;
+	bool skip_unaccessed;
+	bool low_contention;
 	uint32_t chunk_cap;
 	size_t match_elem_size;
 	bool stop_on_max;
@@ -653,6 +660,8 @@ void hmkpm_handle_scan_kernel(hook_fargs3_t *args, void __user *user_ptr, uint64
 
 	with_values = (hdr.flags & HMKPM_SCAN_FLAG_WITH_VALUES) != 0;
 	is_resume = (hdr.flags & HMKPM_SCAN_FLAG_RESUME) != 0;
+	skip_unaccessed = (hdr.flags & HMKPM_SCAN_FLAG_SKIP_UNACCESSED) != 0;
+	low_contention = (hdr.flags & HMKPM_SCAN_FLAG_LOW_CONTENTION) != 0;
 
 	if (hdr.type == HMKPM_SCAN_TYPE_BYTES &&
 	    (hdr.op == HMKPM_SCAN_OP_RANGE || hdr.op == HMKPM_SCAN_OP_NOT_RANGE || with_values)) {
@@ -852,13 +861,163 @@ void hmkpm_handle_scan_kernel(hook_fargs3_t *args, void __user *user_ptr, uint64
 			struct pgt_walk_result walk;
 			bool need_retranslate = false;
 			bool page_aborted = false;
+			bool page_skipped = false;
+			uint64_t off = 0;
+
+			if (low_contention) {
+				/*
+				 * Opt-in low-contention path: hold mmap_read_lock(mm) only
+				 * for PTE walk + 512-byte nofault copy; run pattern matching
+				 * and userspace match flushes strictly outside the lock.
+				 */
+				while (off + type_size <= bytes_to_scan && !scan_done) {
+					uint64_t copy_len = min((uint64_t)sizeof(scan_buf), bytes_to_scan - off);
+					long copy_rc = -EFAULT;
+
+					hmkpm_mmap_read_lock(mm);
+					if (pgt_walk_va(pgd, cur_va + off, false, &walk) &&
+					    (!skip_unaccessed || (walk.flags & HMKPM_PAGE_FLAG_ACCESSED))) {
+						const uint8_t *slice_tkva =
+							(const uint8_t *)pgt_phys_to_virt(walk.pa);
+
+						copy_rc = hmkpm_copy_from_kernel_nofault(scan_buf, slice_tkva,
+											 (size_t)copy_len);
+					} else if (off == 0) {
+						page_skipped = true;
+					}
+					hmkpm_mmap_read_unlock(mm);
+
+					if (page_skipped)
+						break;
+					if (copy_rc != 0) {
+						page_aborted = true;
+						break;
+					}
+
+					uint64_t local_off = 0;
+					while (local_off + type_size <= copy_len) {
+						if (hmkpm_check_match(scan_buf + local_off, &ctx)) {
+							uint64_t match_va = cur_va + off + local_off;
+
+							rc = hmkpm_scan_record_match(mm, user_matches_ptr, &match_chunk,
+										     &match_chunk_count, &total_matches,
+										     hdr.max_matches, chunk_cap,
+										     with_values, stop_on_max, false,
+										     match_va, scan_buf + local_off,
+										     hdr.type, align_step,
+										     r_idx, hdr.range_count,
+										     end_va, type_size,
+										     &scan_done, &need_retranslate,
+										     &out_resume_va,
+										     &out_resume_range_idx,
+										     &out_scan_status);
+							if (rc != 0)
+								goto out_mm;
+							if (scan_done)
+								break;
+						}
+						local_off += align_step;
+					}
+
+					off += local_off;
+				}
+
+				if (page_skipped) {
+					uint64_t skip_span = (walk.span_size >= pgt_page_size) ?
+							     walk.span_size : pgt_page_size;
+					uint64_t skip_base = cur_va & ~(skip_span - 1);
+
+					if ((++pages_walked & 63U) == 0)
+						hmkpm_cond_resched();
+
+					if (skip_base > U64_MAX - skip_span)
+						break;
+					cur_va = skip_base + skip_span;
+					if (cur_va % align_step != 0) {
+						uint64_t pad = align_step - (cur_va % align_step);
+						if (cur_va > U64_MAX - pad)
+							break;
+						cur_va += pad;
+					}
+					if (cur_va >= end_va || end_va - cur_va < type_size)
+						break;
+					continue;
+				}
+
+				if (!scan_done && !page_aborted && off < bytes_to_scan &&
+				    (end_va - (cur_va + off) >= type_size) && type_size > 1) {
+					uint64_t next_page_va = page_base + pgt_page_size;
+					struct pgt_walk_result next_walk;
+					uint64_t first_len = bytes_to_scan - off;
+					uint64_t second_len = min((uint64_t)(type_size - 1),
+								  end_va - next_page_va);
+					bool split_copied = false;
+
+					if (first_len <= sizeof(scan_buf) &&
+					    second_len <= sizeof(scan_buf) - first_len) {
+						hmkpm_mmap_read_lock(mm);
+						if (pgt_walk_va(pgd, cur_va + off, false, &walk) &&
+						    (!skip_unaccessed || (walk.flags & HMKPM_PAGE_FLAG_ACCESSED)) &&
+						    pgt_walk_va(pgd, next_page_va, false, &next_walk) &&
+						    (!skip_unaccessed || (next_walk.flags & HMKPM_PAGE_FLAG_ACCESSED))) {
+							const uint8_t *first_tkva =
+								(const uint8_t *)pgt_phys_to_virt(walk.pa);
+							const uint8_t *next_tkva =
+								(const uint8_t *)pgt_phys_to_virt(next_walk.pa);
+
+							if (hmkpm_copy_from_kernel_nofault(scan_buf, first_tkva,
+											   (size_t)first_len) == 0 &&
+							    hmkpm_copy_from_kernel_nofault(scan_buf + first_len, next_tkva,
+											   (size_t)second_len) == 0)
+								split_copied = true;
+						}
+						hmkpm_mmap_read_unlock(mm);
+					}
+
+					if (split_copied) {
+						uint64_t local_off = 0;
+
+						while (off + local_off < bytes_to_scan &&
+						       (end_va - (cur_va + off + local_off) >= type_size)) {
+							if (hmkpm_check_match(scan_buf + local_off, &ctx)) {
+								uint64_t match_va = cur_va + off + local_off;
+
+								rc = hmkpm_scan_record_match(mm, user_matches_ptr, &match_chunk,
+											     &match_chunk_count, &total_matches,
+											     hdr.max_matches, chunk_cap,
+											     with_values, stop_on_max, false,
+											     match_va, scan_buf + local_off,
+											     hdr.type, align_step,
+											     r_idx, hdr.range_count,
+											     end_va, type_size,
+											     &scan_done, &need_retranslate,
+											     &out_resume_va,
+											     &out_resume_range_idx,
+											     &out_scan_status);
+								if (rc != 0)
+									goto out_mm;
+								if (scan_done)
+									break;
+							}
+							local_off += align_step;
+						}
+					}
+				}
+
+				if ((++pages_walked & 63U) == 0)
+					hmkpm_cond_resched();
+
+				cur_va += bytes_to_scan;
+				continue;
+			}
 
 			hmkpm_mmap_read_lock(mm);
 
-			if (!pgt_walk_va(pgd, cur_va, false, &walk)) {
+			if (!pgt_walk_va(pgd, cur_va, false, &walk) ||
+			    (skip_unaccessed && !(walk.flags & HMKPM_PAGE_FLAG_ACCESSED))) {
 				/*
-				 * Unmapped page or empty upper table: skip the entire
-				 * invalid subtree stride (e.g. 2 MiB / 1 GiB) in O(1).
+				 * Unmapped page, empty upper table, or unaccessed leaf
+				 * (when SKIP_UNACCESSED is set): skip the entire span in O(1).
 				 */
 				uint64_t skip_span = (walk.span_size >= pgt_page_size) ?
 						     walk.span_size : pgt_page_size;
@@ -884,17 +1043,19 @@ void hmkpm_handle_scan_kernel(hook_fargs3_t *args, void __user *user_ptr, uint64
 			}
 
 			const uint8_t *tkva = (const uint8_t *)pgt_phys_to_virt(walk.pa);
+			unsigned int slices_in_lock = 0;
 
 			/* Scan within the current page via nofault-copied stack slices */
-			uint64_t off = 0;
 			while (off + type_size <= bytes_to_scan && !scan_done) {
 				if (unlikely(need_retranslate)) {
-					if (!pgt_walk_va(pgd, cur_va, false, &walk)) {
+					if (!pgt_walk_va(pgd, cur_va, false, &walk) ||
+					    (skip_unaccessed && !(walk.flags & HMKPM_PAGE_FLAG_ACCESSED))) {
 						page_aborted = true;
 						break;
 					}
 					tkva = (const uint8_t *)pgt_phys_to_virt(walk.pa);
 					need_retranslate = false;
+					slices_in_lock = 0;
 				}
 
 				uint64_t copy_len = min((uint64_t)sizeof(scan_buf), bytes_to_scan - off);
@@ -911,7 +1072,7 @@ void hmkpm_handle_scan_kernel(hook_fargs3_t *args, void __user *user_ptr, uint64
 						rc = hmkpm_scan_record_match(mm, user_matches_ptr, &match_chunk,
 									     &match_chunk_count, &total_matches,
 									     hdr.max_matches, chunk_cap,
-									     with_values, stop_on_max,
+									     with_values, stop_on_max, true,
 									     match_va, scan_buf + local_off,
 									     hdr.type, align_step,
 									     r_idx, hdr.range_count,
@@ -929,13 +1090,28 @@ void hmkpm_handle_scan_kernel(hook_fargs3_t *args, void __user *user_ptr, uint64
 				}
 
 				off += local_off;
+
+				/*
+				 * Cap default-mode lock hold at 4 KB (8 x 512B slices) on
+				 * 16 KB page-granule kernels; zero overhead on 4 KB pages.
+				 */
+				if (++slices_in_lock >= HMKPM_SCAN_MAX_SLICES_PER_LOCK &&
+				    !need_retranslate &&
+				    off + type_size <= bytes_to_scan && !scan_done) {
+					hmkpm_mmap_read_unlock(mm);
+					hmkpm_cond_resched();
+					hmkpm_mmap_read_lock(mm);
+					need_retranslate = true;
+					slices_in_lock = 0;
+				}
 			}
 
 			/* Handle cross-page split boundary if item straddles page edge */
 			if (!scan_done && !page_aborted && off < bytes_to_scan &&
 			    (end_va - (cur_va + off) >= type_size) && type_size > 1) {
 				if (unlikely(need_retranslate)) {
-					if (!pgt_walk_va(pgd, cur_va, false, &walk))
+					if (!pgt_walk_va(pgd, cur_va, false, &walk) ||
+					    (skip_unaccessed && !(walk.flags & HMKPM_PAGE_FLAG_ACCESSED)))
 						page_aborted = true;
 					else
 						tkva = (const uint8_t *)pgt_phys_to_virt(walk.pa);
@@ -946,7 +1122,8 @@ void hmkpm_handle_scan_kernel(hook_fargs3_t *args, void __user *user_ptr, uint64
 					uint64_t next_page_va = page_base + pgt_page_size;
 					struct pgt_walk_result next_walk;
 
-					if (pgt_walk_va(pgd, next_page_va, false, &next_walk)) {
+					if (pgt_walk_va(pgd, next_page_va, false, &next_walk) &&
+					    (!skip_unaccessed || (next_walk.flags & HMKPM_PAGE_FLAG_ACCESSED))) {
 						const uint8_t *next_tkva =
 							(const uint8_t *)pgt_phys_to_virt(next_walk.pa);
 						uint64_t first_len = bytes_to_scan - off;
@@ -968,7 +1145,7 @@ void hmkpm_handle_scan_kernel(hook_fargs3_t *args, void __user *user_ptr, uint64
 									rc = hmkpm_scan_record_match(mm, user_matches_ptr, &match_chunk,
 												     &match_chunk_count, &total_matches,
 												     hdr.max_matches, chunk_cap,
-												     with_values, stop_on_max,
+												     with_values, stop_on_max, true,
 												     match_va, scan_buf + local_off,
 												     hdr.type, align_step,
 												     r_idx, hdr.range_count,
@@ -1146,6 +1323,7 @@ void hmkpm_handle_scan_refine(hook_fargs3_t *args, void __user *user_ptr, uint64
 	} in_chunk, out_chunk;
 	bool with_values;
 	bool is_delta_op;
+	bool skip_unaccessed;
 	uint8_t scan_op = 0;
 	uint32_t type_size;
 	uint32_t chunk_cap;
@@ -1193,6 +1371,7 @@ void hmkpm_handle_scan_refine(hook_fargs3_t *args, void __user *user_ptr, uint64
 
 	with_values = (hdr.flags & HMKPM_REFINE_FLAG_WITH_VALUES) != 0;
 	is_delta_op = (hdr.op >= HMKPM_REFINE_OP_CHANGED);
+	skip_unaccessed = (hdr.flags & HMKPM_REFINE_FLAG_SKIP_UNACCESSED) != 0;
 
 	if (is_delta_op && !with_values) {
 		rc = -EINVAL;
@@ -1307,6 +1486,8 @@ void hmkpm_handle_scan_refine(hook_fargs3_t *args, void __user *user_ptr, uint64
 			goto out_mm;
 		}
 
+		unsigned int locked_items = 0;
+
 		hmkpm_pt_cache_init(&cache);
 		hmkpm_mmap_read_lock(mm);
 
@@ -1315,7 +1496,16 @@ void hmkpm_handle_scan_refine(hook_fargs3_t *args, void __user *user_ptr, uint64
 			uint8_t val_buf[8];
 			bool matched;
 
-			if (!hmkpm_read_locked_cached(&cache, pgd, orig_va, val_buf, type_size))
+			if (locked_items >= HMKPM_REFINE_LOCK_BUDGET) {
+				hmkpm_mmap_read_unlock(mm);
+				hmkpm_pt_cache_init(&cache);
+				hmkpm_mmap_read_lock(mm);
+				locked_items = 0;
+			}
+			locked_items++;
+
+			if (!hmkpm_read_locked_cached_ex(&cache, pgd, orig_va, val_buf,
+							 type_size, skip_unaccessed))
 				continue;
 
 			if (is_delta_op) {

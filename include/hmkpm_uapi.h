@@ -2,7 +2,7 @@
 /*
  * Copyright (c) 2026 Yervant7
  *
- * HuntMemory-KPM (HMKPM) Userspace / Kernel Shared Protocol UAPI (v3.1.0)
+ * HuntMemory-KPM (HMKPM) Userspace / Kernel Shared Protocol UAPI (v3.3.0)
  *
  * Channel: __NR_getresuid dispatched when arg0 matches a valid HMKPM magic:
  *
@@ -36,12 +36,12 @@ extern "C" {
 
 /* Version Information */
 #define HMKPM_VERSION_MAJOR		3
-#define HMKPM_VERSION_MINOR		1
+#define HMKPM_VERSION_MINOR		3
 #define HMKPM_VERSION_PATCH		0
 #define HMKPM_VERSION_CODE		(((uint32_t)HMKPM_VERSION_MAJOR << 16) | \
 					 ((uint32_t)HMKPM_VERSION_MINOR << 8) | \
 					 ((uint32_t)HMKPM_VERSION_PATCH))
-#define HMKPM_VERSION_STR		"3.1.0"
+#define HMKPM_VERSION_STR		"3.3.0"
 
 /* Protocol Magic Codes */
 #define HMKPM_MAGIC			0x484D4B504DULL /* "HMKPM" */
@@ -73,11 +73,14 @@ extern "C" {
 #define HMKPM_FEATURE_FSNOTIFY_FILTER	(1ULL << 11)
 #define HMKPM_FEATURE_ENUM_VMAS		(1ULL << 12)
 #define HMKPM_FEATURE_FSNOTIFY_CTL	(1ULL << 13)
+#define HMKPM_FEATURE_AF_FILTER		(1ULL << 14)
+#define HMKPM_FEATURE_IO_FLAGS		(1ULL << 15)
 #define HMKPM_ALL_FEATURES		(HMKPM_FEATURE_READ | HMKPM_FEATURE_WRITE | \
 					 HMKPM_FEATURE_READ_BATCH | HMKPM_FEATURE_WRITE_BATCH | \
 					 HMKPM_FEATURE_V2P_BATCH | HMKPM_FEATURE_SCAN_KERNEL | \
 					 HMKPM_FEATURE_READ_CHAIN | HMKPM_FEATURE_SCAN_REFINE | \
-					 HMKPM_FEATURE_ENUM_REGIONS | HMKPM_FEATURE_SCAN_EXT)
+					 HMKPM_FEATURE_ENUM_REGIONS | HMKPM_FEATURE_SCAN_EXT | \
+					 HMKPM_FEATURE_AF_FILTER | HMKPM_FEATURE_IO_FLAGS)
 
 /* Runtime Telemetry Enumerations */
 enum hmkpm_lock_source {
@@ -99,7 +102,10 @@ enum hmkpm_fsnotify_mode {
 	HMKPM_FSNOTIFY_CALLER_UIDS	= 2,
 };
 
-/* Transfer & Batch Limits */
+/* Transfer & Batch Flags & Limits */
+#define HMKPM_IO_FLAG_SKIP_UNACCESSED	(1U << 0)
+#define HMKPM_IO_FLAGS_MASK		(HMKPM_IO_FLAG_SKIP_UNACCESSED)
+
 #define HMKPM_MAX_BATCH_ENTRIES		65536U
 #define HMKPM_MAX_ENTRY_SIZE		(64ULL << 20)
 #define HMKPM_MAX_SINGLE_SIZE		(64ULL << 20)
@@ -110,6 +116,7 @@ enum hmkpm_fsnotify_mode {
 #define HMKPM_PAGE_FLAG_RO		(1U << 1)
 #define HMKPM_PAGE_FLAG_DIRTY		(1U << 2)
 #define HMKPM_PAGE_FLAG_BLOCK		(1U << 3)
+#define HMKPM_PAGE_FLAG_ACCESSED	(1U << 4)
 
 #define HMKPM_MAX_V2P_ENTRIES		65536U
 
@@ -144,13 +151,23 @@ enum hmkpm_scan_op {
  *   HMKPM_SCAN_FLAG_WITH_VALUES: Output struct hmkpm_scan_val_match (va, value) pairs
  *                                instead of bare uint64_t VAs (scalar types I8..F64 only).
  *   HMKPM_SCAN_FLAG_RESUME:      Resume from input (resume_range_idx, resume_va) cursor.
+ *   HMKPM_SCAN_FLAG_SKIP_UNACCESSED:
+ *                                Skip resident pages/blocks with PTE_AF == 0 without
+ *                                reading their physical frames through the linear map.
+ *   HMKPM_SCAN_FLAG_LOW_CONTENTION:
+ *                                Release mmap_read_lock(mm) after each 512-byte slice copy
+ *                                and run pattern matching and match flushes outside the lock.
  */
 #define HMKPM_SCAN_FLAG_COUNT_ALL	(1U << 0)
 #define HMKPM_SCAN_FLAG_WITH_VALUES	(1U << 1)
 #define HMKPM_SCAN_FLAG_RESUME		(1U << 2)
+#define HMKPM_SCAN_FLAG_SKIP_UNACCESSED	(1U << 3)
+#define HMKPM_SCAN_FLAG_LOW_CONTENTION	(1U << 4)
 #define HMKPM_SCAN_FLAGS_MASK		(HMKPM_SCAN_FLAG_COUNT_ALL | \
 					 HMKPM_SCAN_FLAG_WITH_VALUES | \
-					 HMKPM_SCAN_FLAG_RESUME)
+					 HMKPM_SCAN_FLAG_RESUME | \
+					 HMKPM_SCAN_FLAG_SKIP_UNACCESSED | \
+					 HMKPM_SCAN_FLAG_LOW_CONTENTION)
 
 #define HMKPM_SCAN_STATUS_COMPLETE	0U
 #define HMKPM_SCAN_STATUS_TRUNCATED	1U
@@ -160,9 +177,12 @@ enum hmkpm_scan_op {
 #define HMKPM_MAX_SCAN_MATCHES		1048576U
 
 /* Pointer Chain Resolution Flags, Status & Limits */
-#define HMKPM_CHAIN_FLAG_DEREF_LAST	(1U << 0)
-#define HMKPM_CHAIN_FLAG_PTR32		(1U << 1)
-#define HMKPM_CHAIN_FLAGS_MASK		(HMKPM_CHAIN_FLAG_DEREF_LAST | HMKPM_CHAIN_FLAG_PTR32)
+#define HMKPM_CHAIN_FLAG_DEREF_LAST		(1U << 0)
+#define HMKPM_CHAIN_FLAG_PTR32			(1U << 1)
+#define HMKPM_CHAIN_FLAG_SKIP_UNACCESSED	(1U << 2)
+#define HMKPM_CHAIN_FLAGS_MASK			(HMKPM_CHAIN_FLAG_DEREF_LAST | \
+						 HMKPM_CHAIN_FLAG_PTR32 | \
+						 HMKPM_CHAIN_FLAG_SKIP_UNACCESSED)
 
 #define HMKPM_CHAIN_STATUS_OK		0U
 #define HMKPM_CHAIN_STATUS_FAULT_HOP	1U
@@ -188,8 +208,10 @@ enum hmkpm_refine_op {
 	HMKPM_REFINE_OP_DECREASED	= 9,
 };
 
-#define HMKPM_REFINE_FLAG_WITH_VALUES	(1U << 0)
-#define HMKPM_REFINE_FLAGS_MASK		(HMKPM_REFINE_FLAG_WITH_VALUES)
+#define HMKPM_REFINE_FLAG_WITH_VALUES		(1U << 0)
+#define HMKPM_REFINE_FLAG_SKIP_UNACCESSED	(1U << 1)
+#define HMKPM_REFINE_FLAGS_MASK			(HMKPM_REFINE_FLAG_WITH_VALUES | \
+						 HMKPM_REFINE_FLAG_SKIP_UNACCESSED)
 #define HMKPM_MAX_REFINE_COUNT		1048576U
 
 /* Mapped-Region Enumeration Flags & Limits */
@@ -200,7 +222,10 @@ enum hmkpm_refine_op {
 
 #define HMKPM_ENUM_FLAG_WRITABLE_ONLY	(1U << 0)
 #define HMKPM_ENUM_FLAG_EXEC_ONLY	(1U << 1)
-#define HMKPM_ENUM_FLAGS_MASK		(HMKPM_ENUM_FLAG_WRITABLE_ONLY | HMKPM_ENUM_FLAG_EXEC_ONLY)
+#define HMKPM_ENUM_FLAG_ACCESSED_ONLY	(1U << 2)
+#define HMKPM_ENUM_FLAGS_MASK		(HMKPM_ENUM_FLAG_WRITABLE_ONLY | \
+					 HMKPM_ENUM_FLAG_EXEC_ONLY | \
+					 HMKPM_ENUM_FLAG_ACCESSED_ONLY)
 
 #define HMKPM_MAX_ENUM_REGIONS		16384U
 
@@ -245,7 +270,7 @@ struct hmkpm_version_info {
 	uint32_t struct_size;      /* sizeof(struct hmkpm_version_info) == 80 */
 	uint32_t version_code;     /* (major << 16) | (minor << 8) | patch */
 	uint16_t version_major;    /* e.g. 3 */
-	uint16_t version_minor;    /* e.g. 1 */
+	uint16_t version_minor;    /* e.g. 3 */
 	uint16_t version_patch;    /* e.g. 0 */
 	uint8_t  is_lockless;      /* 1 if running in lockless mode, 0 otherwise */
 	uint8_t  lock_source;      /* enum hmkpm_lock_source */
@@ -258,13 +283,13 @@ struct hmkpm_version_info {
 	uint8_t  fsnotify_mode;    /* enum hmkpm_fsnotify_mode */
 	uint64_t features;         /* Active HMKPM_FEATURE_* bitmask */
 	uint64_t reserved[2];      /* Reserved for future telemetry (zeroed) */
-	char     version_str[16];  /* NUL-terminated version string (e.g. "3.1.0") */
+	char     version_str[16];  /* NUL-terminated version string (e.g. "3.3.0") */
 };
 
 /* Single Request Header (24 bytes) */
 struct hmkpm_req {
 	int32_t  pid;
-	uint32_t _pad;
+	uint32_t flags;            /* HMKPM_IO_FLAG_* */
 	uint64_t addr;
 	uint64_t size;
 };
@@ -272,7 +297,7 @@ struct hmkpm_req {
 /* Batch Request Header (24 bytes) & Entry (16 bytes) */
 struct hmkpm_batch_hdr {
 	int32_t  pid;
-	uint32_t _pad;
+	uint32_t flags;            /* HMKPM_IO_FLAG_* */
 	uint64_t count;
 	uint64_t data_total;
 };
@@ -426,7 +451,7 @@ struct hmkpm_fsnotify_ctl {
 	uint32_t mode;       /* In (SET_MODE) / Out (all ops): enum hmkpm_fsnotify_mode */
 	uint32_t uid;        /* Input (ADD_UID / DEL_UID): caller UID */
 	uint32_t uid_count;  /* In (SET_UIDS) / Out (all ops): active allowlist count */
-	uint32_t hooked;     /* Output: 1 if fsnotify hook installed, 0 otherwise */
+	uint32_t hooked;     /* Output: 1 if fsnotify hook currently attached, 0 otherwise */
 	uint32_t flags;      /* Input: reserved (must be 0) */
 	uint32_t uids[HMKPM_FSNOTIFY_MAX_UIDS]; /* In (SET_UIDS) / Out (all ops): packed UIDs */
 };

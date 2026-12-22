@@ -82,8 +82,17 @@ static inline bool pgt_decode_leaf(uint64_t desc, uint64_t va, uint64_t leaf_siz
 	if (is_block)
 		flags |= HMKPM_PAGE_FLAG_BLOCK;
 
-	if (desc & ((1ULL << 55) | (1ULL << 51)))
+	/*
+	 * Dirty state on ARM64 Linux:
+	 *   - Bit 55 (PTE_DIRTY): software dirty bit.
+	 *   - Bit 51 (PTE_DBM/PTE_WRITE) with bit 7 (PTE_RDONLY) cleared: hardware-dirty.
+	 */
+	if ((desc & (1ULL << 55)) || ((desc & (1ULL << 51)) && !(desc & (1ULL << 7))))
 		flags |= HMKPM_PAGE_FLAG_DIRTY;
+
+	/* Bit 10 is PTE_AF (Access Flag) */
+	if (desc & (1ULL << 10))
+		flags |= HMKPM_PAGE_FLAG_ACCESSED;
 
 	base = pgt_desc_to_phys(desc);
 	if (base & leaf_mask)
@@ -376,13 +385,17 @@ static inline uint32_t hmkpm_walk_res_to_region_flags(const struct pgt_walk_resu
 	return rflags;
 }
 
-static inline bool hmkpm_enum_filter_match(uint32_t enum_flags, uint32_t rflags)
+static inline bool hmkpm_enum_filter_match(uint32_t enum_flags, uint32_t rflags,
+					   uint32_t walk_flags)
 {
 	if ((enum_flags & HMKPM_ENUM_FLAG_WRITABLE_ONLY) &&
 	    !(rflags & HMKPM_REGION_FLAG_WRITE))
 		return false;
 	if ((enum_flags & HMKPM_ENUM_FLAG_EXEC_ONLY) &&
 	    !(rflags & HMKPM_REGION_FLAG_EXEC))
+		return false;
+	if ((enum_flags & HMKPM_ENUM_FLAG_ACCESSED_ONLY) &&
+	    !(walk_flags & HMKPM_PAGE_FLAG_ACCESSED))
 		return false;
 	return true;
 }
@@ -622,7 +635,7 @@ void hmkpm_handle_enum_regions(hook_fargs3_t *args, void __user *user_ptr, uint6
 				}
 
 				rflags = hmkpm_walk_res_to_region_flags(&res);
-				if (!hmkpm_enum_filter_match(hdr.flags, rflags)) {
+				if (!hmkpm_enum_filter_match(hdr.flags, rflags, res.flags)) {
 					hmkpm_enum_close_on_gap(&st, skip_end);
 					va = skip_end;
 					break;
@@ -662,6 +675,7 @@ void hmkpm_handle_enum_regions(hook_fargs3_t *args, void __user *user_ptr, uint6
 
 		if (reached_l3 && !st.limit_reached && validate_virt_range(table_va, pgt_page_size) == 0) {
 			uint64_t idx = (va >> pgt_page_shift) & (pxd_ptrs - 1);
+			unsigned int ptes_scanned = 0;
 
 			while (idx < pxd_ptrs && va < end_va && !st.limit_reached) {
 				uint64_t desc = 0;
@@ -681,7 +695,7 @@ void hmkpm_handle_enum_regions(hook_fargs3_t *args, void __user *user_ptr, uint6
 					idx++;
 				} else {
 					rflags = hmkpm_walk_res_to_region_flags(&res);
-					if (!hmkpm_enum_filter_match(hdr.flags, rflags)) {
+					if (!hmkpm_enum_filter_match(hdr.flags, rflags, res.flags)) {
 						hmkpm_enum_close_on_gap(&st, page_end);
 						va = page_end;
 						idx++;
@@ -691,7 +705,8 @@ void hmkpm_handle_enum_regions(hook_fargs3_t *args, void __user *user_ptr, uint6
 					}
 				}
 
-				if (st.chunk_count >= HMKPM_ENUM_CHUNK_ENTRIES)
+				if (st.chunk_count >= HMKPM_ENUM_CHUNK_ENTRIES ||
+				    ++ptes_scanned >= HMKPM_ENUM_L3_BUDGET)
 					break;
 			}
 		}

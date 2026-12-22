@@ -11,6 +11,8 @@
  * Synchronize D-cache to PoU and invalidate I-cache across the Inner Shareable
  * domain after writing to an EL0-executable page via the kernel linear map.
  * Respects ARMv8.2+ CTR_EL0.IDC (bit 28) and CTR_EL0.DIC (bit 29) hints.
+ * On PIPT L1 instruction caches (CTR_EL0.L1Ip == 0b11), invalidates only the
+ * modified cache lines with `ic ivau` instead of broadcasting `ic ialluis`.
  */
 static inline void hmkpm_sync_icache_kva(const void *kva, size_t len)
 {
@@ -43,15 +45,34 @@ static inline void hmkpm_sync_icache_kva(const void *kva, size_t len)
 	asm volatile("dsb ish" ::: "memory");
 
 	if (!dic) {
-		asm volatile("ic ialluis\n"
-			     "dsb ish\n" ::: "memory");
+		uint64_t l1ip = (ctr >> 14) & 3ULL;
+
+		if (l1ip == 3ULL && len <= pgt_page_size) {
+			uint64_t iline = 4ULL << (ctr & 0xFULL);
+			uintptr_t addr;
+			uintptr_t end;
+
+			if (iline < 16)
+				iline = 16;
+
+			addr = (uintptr_t)kva & ~(uintptr_t)(iline - 1);
+			end = (uintptr_t)kva + len;
+
+			for (; addr < end; addr += iline)
+				asm volatile("ic ivau, %0" :: "r"(addr) : "memory");
+			asm volatile("dsb ish" ::: "memory");
+		} else {
+			asm volatile("ic ialluis\n"
+				     "dsb ish\n" ::: "memory");
+		}
 	}
 
 	asm volatile("isb" ::: "memory");
 }
 
 static __noinline ssize_t pgt_rw_mm(struct mm_struct *mm, uint64_t remote_va, size_t len,
-				    void __user *local_buf, bool is_write)
+				    void __user *local_buf, bool is_write,
+				    bool require_accessed)
 {
 	ssize_t total = 0;
 	uint64_t pgd = 0;
@@ -100,7 +121,8 @@ static __noinline ssize_t pgt_rw_mm(struct mm_struct *mm, uint64_t remote_va, si
 		/* Lock target mm for page table resolution and nofault in-kernel copy */
 		hmkpm_mmap_read_lock(mm);
 
-		if (!pgt_walk_va(pgd, remote_va, is_write, &walk)) {
+		if (!pgt_walk_va(pgd, remote_va, is_write, &walk) ||
+		    (require_accessed && !(walk.flags & HMKPM_PAGE_FLAG_ACCESSED))) {
 			hmkpm_mmap_read_unlock(mm);
 			if (total > 0)
 				break;
@@ -148,7 +170,8 @@ static __noinline ssize_t pgt_rw_mm(struct mm_struct *mm, uint64_t remote_va, si
 }
 
 static ssize_t pgt_rw(pid_t pid, uint64_t remote_va, size_t len,
-		      void __user *local_buf, bool is_write)
+		      void __user *local_buf, bool is_write,
+		      bool require_accessed)
 {
 	struct task_struct *task = NULL;
 	struct mm_struct *mm = NULL;
@@ -172,7 +195,7 @@ static ssize_t pgt_rw(pid_t pid, uint64_t remote_va, size_t len,
 	if (!mm)
 		return -ESRCH;
 
-	ret = pgt_rw_mm(mm, remote_va, len, local_buf, is_write);
+	ret = pgt_rw_mm(mm, remote_va, len, local_buf, is_write, require_accessed);
 
 	kfunc(mmput)(mm);
 	return ret;
@@ -189,7 +212,8 @@ static ssize_t pgt_rw(pid_t pid, uint64_t remote_va, size_t len,
 static __noinline int hmkpm_batch_read_group(struct mm_struct *mm, uint64_t pgd,
 					     struct hmkpm_batch_entry *entries,
 					     uint32_t count, size_t total_bytes,
-					     void __user *dst_user)
+					     void __user *dst_user,
+					     bool skip_unaccessed)
 {
 	uint8_t cbuf[HMKPM_BATCH_COALESCE_BUF_SIZE];
 	struct hmkpm_pt_cache cache;
@@ -210,7 +234,7 @@ static __noinline int hmkpm_batch_read_group(struct mm_struct *mm, uint64_t pgd,
 		if (sz == 0)
 			continue;
 
-		if (hmkpm_pt_cache_translate(&cache, pgd, va, &pa) &&
+		if (hmkpm_pt_cache_translate_ex(&cache, pgd, va, skip_unaccessed, &pa) &&
 		    hmkpm_copy_from_kernel_nofault(cbuf + local_off,
 						   (const void *)pgt_phys_to_virt(pa),
 						   sz) == 0) {
@@ -251,6 +275,7 @@ void hmkpm_handle_single(hook_fargs3_t *args, void __user *user_ptr, uint64_t to
 	struct hmkpm_req req;
 	void __user *data_ptr;
 	bool write_op = (magic == HMKPM_MAGIC_WRITE);
+	bool skip_unaccessed;
 	ssize_t ret;
 
 	if (total_len < HMKPM_REQ_SIZE) {
@@ -267,6 +292,13 @@ void hmkpm_handle_single(hook_fargs3_t *args, void __user *user_ptr, uint64_t to
 		args->ret = (uint64_t)(long)-EINVAL;
 		return;
 	}
+
+	if (req.flags & ~HMKPM_IO_FLAGS_MASK) {
+		args->ret = (uint64_t)(long)-EINVAL;
+		return;
+	}
+
+	skip_unaccessed = (req.flags & HMKPM_IO_FLAG_SKIP_UNACCESSED) != 0;
 
 	if (req.size == 0) {
 		if (total_len != HMKPM_REQ_SIZE)
@@ -295,7 +327,7 @@ void hmkpm_handle_single(hook_fargs3_t *args, void __user *user_ptr, uint64_t to
 
 	data_ptr = (void __user *)((uint8_t __user *)user_ptr + HMKPM_REQ_SIZE);
 
-	ret = pgt_rw((pid_t)req.pid, req.addr, req.size, data_ptr, write_op);
+	ret = pgt_rw((pid_t)req.pid, req.addr, req.size, data_ptr, write_op, skip_unaccessed);
 	if (ret < 0) {
 		args->ret = (uint64_t)(long)ret;
 	} else if ((uint64_t)ret != req.size) {
@@ -308,6 +340,7 @@ void hmkpm_handle_single(hook_fargs3_t *args, void __user *user_ptr, uint64_t to
 void hmkpm_handle_batch(hook_fargs3_t *args, void __user *user_ptr, uint64_t total_len, uint64_t magic)
 {
 	bool write_op = (magic == HMKPM_MAGIC_WRITE_BATCH);
+	bool skip_unaccessed;
 	struct hmkpm_batch_hdr hdr;
 	struct hmkpm_batch_entry chunk[HMKPM_BATCH_CHUNK_ENTRIES];
 	uint64_t entries_bytes;
@@ -341,6 +374,13 @@ void hmkpm_handle_batch(hook_fargs3_t *args, void __user *user_ptr, uint64_t tot
 		rc = -EINVAL;
 		goto out;
 	}
+
+	if (hdr.flags & ~HMKPM_IO_FLAGS_MASK) {
+		rc = -EINVAL;
+		goto out;
+	}
+
+	skip_unaccessed = (hdr.flags & HMKPM_IO_FLAG_SKIP_UNACCESSED) != 0;
 
 	if (hdr.count == 0) {
 		if (hdr.data_total != 0) {
@@ -498,7 +538,7 @@ void hmkpm_handle_batch(hook_fargs3_t *args, void __user *user_ptr, uint64_t tot
 								   data_start + data_off);
 					rc = hmkpm_batch_read_group(mm, pgd, &chunk[i],
 								    group_end - i, group_bytes,
-								    data_ptr);
+								    data_ptr, skip_unaccessed);
 					if (rc != 0)
 						goto out_mm;
 
@@ -521,7 +561,7 @@ void hmkpm_handle_batch(hook_fargs3_t *args, void __user *user_ptr, uint64_t tot
 				continue;
 			}
 
-			ret = pgt_rw_mm(mm, untagged_addr, req_size, data_ptr, write_op);
+			ret = pgt_rw_mm(mm, untagged_addr, req_size, data_ptr, write_op, skip_unaccessed);
 			if (ret < 0) {
 				e->size = 0;
 				if (!write_op)
@@ -563,6 +603,52 @@ out_mm:
 
 out:
 	args->ret = (uint64_t)(long)rc;
+}
+
+/*
+ * Marked __noinline so local hmkpm_pt_cache and pgt_walk_result stay out of
+ * hmkpm_handle_v2p_batch()'s stack frame (which holds the 64-entry chunk).
+ */
+static __noinline void hmkpm_v2p_walk_subbatch(struct mm_struct *mm, uint64_t pgd,
+					       struct hmkpm_v2p_entry *entries,
+					       uint32_t count)
+{
+	struct hmkpm_pt_cache cache;
+	uint32_t i;
+
+	hmkpm_pt_cache_init(&cache);
+	hmkpm_mmap_read_lock(mm);
+
+	for (i = 0; i < count; ++i) {
+		struct hmkpm_v2p_entry *e = &entries[i];
+		uint64_t va = pgt_untag_user_va(e->va);
+
+		if (cache.valid && (va & ~cache.span_mask) == cache.va_base) {
+			e->pa = cache.pa_base | (va & cache.span_mask);
+			e->flags = cache.flags;
+			e->page_size = (uint32_t)(cache.span_mask + 1ULL);
+		} else {
+			struct pgt_walk_result res;
+
+			if (pgt_walk_va(pgd, va, false, &res)) {
+				cache.span_mask = res.span_size - 1;
+				cache.va_base = va & ~cache.span_mask;
+				cache.pa_base = res.pa & ~cache.span_mask;
+				cache.flags = res.flags;
+				cache.valid = true;
+
+				e->pa = res.pa;
+				e->flags = res.flags;
+				e->page_size = (uint32_t)res.span_size;
+			} else {
+				e->pa = 0;
+				e->flags = 0;
+				e->page_size = 0;
+			}
+		}
+	}
+
+	hmkpm_mmap_read_unlock(mm);
 }
 
 void hmkpm_handle_v2p_batch(hook_fargs3_t *args, void __user *user_ptr, uint64_t total_len)
@@ -661,17 +747,11 @@ void hmkpm_handle_v2p_batch(hook_fargs3_t *args, void __user *user_ptr, uint64_t
 			goto out_mm;
 		}
 
-		hmkpm_mmap_read_lock(mm);
-		for (i = 0; i < chunk_count; ++i) {
-			struct hmkpm_v2p_entry *e = &chunk[i];
-			uint32_t flags = 0;
-			uint32_t page_sz = 0;
+		for (i = 0; i < chunk_count; i += HMKPM_V2P_LOCK_BUDGET) {
+			uint32_t sub = min(chunk_count - i, (uint32_t)HMKPM_V2P_LOCK_BUDGET);
 
-			e->pa = pgt_pgtable_inspect(pgd, e->va, &flags, &page_sz);
-			e->flags = flags;
-			e->page_size = page_sz;
+			hmkpm_v2p_walk_subbatch(mm, pgd, &chunk[i], sub);
 		}
-		hmkpm_mmap_read_unlock(mm);
 
 		if (hmkpm_copy_to_user(entry_ptr, chunk, chunk_bytes) != 0) {
 			rc = -EFAULT;
@@ -721,6 +801,7 @@ static __noinline int hmkpm_chain_exec_one(struct mm_struct *mm, uint64_t pgd,
 	uint32_t orig_read_size = req->read_size;
 	bool deref_last = (req->flags & HMKPM_CHAIN_FLAG_DEREF_LAST) != 0;
 	bool ptr32 = (req->flags & HMKPM_CHAIN_FLAG_PTR32) != 0;
+	bool skip_unaccessed = (req->flags & HMKPM_CHAIN_FLAG_SKIP_UNACCESSED) != 0;
 	size_t ptr_sz = ptr32 ? 4U : 8U;
 	uint64_t va = pgt_untag_user_va(req->base_va);
 	uint16_t hops = 0;
@@ -744,7 +825,8 @@ static __noinline int hmkpm_chain_exec_one(struct mm_struct *mm, uint64_t pgd,
 			uint8_t ptr_buf[8];
 			uint64_t next_va;
 
-			if (!hmkpm_read_locked_cached(&cache, pgd, va, ptr_buf, ptr_sz)) {
+			if (!hmkpm_read_locked_cached_ex(&cache, pgd, va, ptr_buf, ptr_sz,
+							 skip_unaccessed)) {
 				req->status = HMKPM_CHAIN_STATUS_FAULT_HOP;
 				req->resolved_va = va;
 				req->hops_done = 0;
@@ -785,7 +867,8 @@ static __noinline int hmkpm_chain_exec_one(struct mm_struct *mm, uint64_t pgd,
 				uint64_t next_va;
 
 				if (va == 0 ||
-				    !hmkpm_read_locked_cached(&cache, pgd, va, ptr_buf, ptr_sz)) {
+				    !hmkpm_read_locked_cached_ex(&cache, pgd, va, ptr_buf, ptr_sz,
+								 skip_unaccessed)) {
 					req->status = HMKPM_CHAIN_STATUS_FAULT_HOP;
 					req->resolved_va = va;
 					req->hops_done = hops;
@@ -830,7 +913,8 @@ static __noinline int hmkpm_chain_exec_one(struct mm_struct *mm, uint64_t pgd,
 
 	if (orig_read_size <= 512U) {
 		uint8_t small_buf[512];
-		bool ok = hmkpm_read_locked_cached(&cache, pgd, va, small_buf, orig_read_size);
+		bool ok = hmkpm_read_locked_cached_ex(&cache, pgd, va, small_buf,
+						      orig_read_size, skip_unaccessed);
 
 		hmkpm_mmap_read_unlock(mm);
 
@@ -852,7 +936,7 @@ static __noinline int hmkpm_chain_exec_one(struct mm_struct *mm, uint64_t pgd,
 	hmkpm_mmap_read_unlock(mm);
 
 	{
-		ssize_t rd = pgt_rw_mm(mm, va, orig_read_size, data_dst, false);
+		ssize_t rd = pgt_rw_mm(mm, va, orig_read_size, data_dst, false, skip_unaccessed);
 
 		if (rd < 0) {
 			req->status = HMKPM_CHAIN_STATUS_FAULT_DATA;

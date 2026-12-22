@@ -19,7 +19,7 @@
 #define HMKPM_BTF_KIND_UNION		5
 
 #define HMKPM_VMA_PATH_BUF_SIZE		512
-#define HMKPM_VMA_MAX_SCAN_PER_LOCK	64U
+#define HMKPM_VMA_MAX_SCAN_PER_LOCK	8U
 
 struct path;
 
@@ -479,7 +479,11 @@ static __attribute__((noinline)) void hmkpm_vma_resolve_name(const struct vm_are
 
 	if (vma_layout.has_anon_name) {
 		uintptr_t anon_ptr = 0;
+		uintptr_t str_va;
 		size_t max_raw;
+		size_t page_left;
+		size_t first_len;
+		size_t copied_len = 0;
 		size_t raw_len = 0;
 		size_t pos = 0;
 		const char *prefix = "[anon:";
@@ -492,34 +496,33 @@ static __attribute__((noinline)) void hmkpm_vma_resolve_name(const struct vm_are
 		    !hmkpm_kptr_valid_aligned(anon_ptr))
 			return;
 
-		/* Read raw NUL-terminated name safely in bounded chunks (handle end-of-page) */
+		/* Read raw NUL-terminated name in at most two page-bounded nofault chunks */
 		max_raw = HMKPM_VMA_NAME_MAX - 8U; /* room for "[anon:" + "]" + '\0' */
 		if (max_raw > sizeof(path_buf) - 1U)
 			max_raw = sizeof(path_buf) - 1U;
 
-		hmkpm_memzero(path_buf, max_raw + 1U);
-		if (hmkpm_copy_from_kernel_nofault(path_buf,
-						   (const void *)(anon_ptr +
-								  (uintptr_t)vma_layout.anon_name_str_off),
-						   max_raw) != 0) {
-			/* Fallback byte-by-byte up to first fault or NUL if near a page boundary */
-			for (i = 0; i < max_raw; i++) {
-				char c = '\0';
+		str_va = anon_ptr + (uintptr_t)vma_layout.anon_name_str_off;
+		page_left = (size_t)(pgt_page_size - (str_va & (pgt_page_size - 1)));
+		first_len = min(max_raw, page_left);
 
-				if (hmkpm_copy_from_kernel_nofault(&c,
-								   (const void *)(anon_ptr +
-										  (uintptr_t)vma_layout.anon_name_str_off + i),
-								   1) != 0)
-					break;
-				path_buf[i] = c;
-				if (c == '\0')
-					break;
+		if (hmkpm_copy_from_kernel_nofault(path_buf, (const void *)str_va, first_len) != 0)
+			return;
+
+		copied_len = first_len;
+		while (raw_len < copied_len && path_buf[raw_len] != '\0')
+			raw_len++;
+
+		if (raw_len == copied_len && first_len < max_raw) {
+			size_t second_len = max_raw - first_len;
+
+			if (hmkpm_copy_from_kernel_nofault(path_buf + first_len,
+							   (const void *)(str_va + first_len),
+							   second_len) == 0) {
+				copied_len += second_len;
+				while (raw_len < copied_len && path_buf[raw_len] != '\0')
+					raw_len++;
 			}
 		}
-		path_buf[max_raw] = '\0';
-
-		while (raw_len < max_raw && path_buf[raw_len] != '\0')
-			raw_len++;
 
 		if (raw_len == 0)
 			return;
@@ -617,6 +620,7 @@ void hmkpm_handle_enum_vmas(hook_fargs3_t *args, void __user *user_ptr, uint64_t
 	uint64_t mm_brk = 0;
 	uint64_t mm_start_stack = 0;
 	uint32_t written = 0;
+	uint32_t chunk_count = 0;
 	bool done = false;
 	int rc = 0;
 	struct task_struct *task = NULL;
@@ -719,8 +723,7 @@ void hmkpm_handle_enum_vmas(hook_fargs3_t *args, void __user *user_ptr, uint64_t
 
 	va = start_va;
 
-	while (va < end_va && written < hdr.max_entries && !done) {
-		uint32_t chunk_count = 0;
+	while (va < end_va && (written + chunk_count) < hdr.max_entries && !done) {
 		unsigned int scanned = 0;
 
 		hmkpm_mmap_read_lock(mm);
@@ -795,19 +798,33 @@ void hmkpm_handle_enum_vmas(hook_fargs3_t *args, void __user *user_ptr, uint64_t
 				hmkpm_vma_resolve_name(vma, vm_start, vm_end, vm_file,
 						       mm_start_brk, mm_brk, mm_start_stack, dst);
 			}
+
+			/* Release mmap_read_lock after at most one d_path() traversal */
+			if (vm_file != 0)
+				break;
 		}
 
 		hmkpm_mmap_read_unlock(mm);
 
-		if (chunk_count > 0) {
+		if (chunk_count >= HMKPM_VMA_CHUNK_ENTRIES ||
+		    (chunk_count > 0 && (done || va >= end_va ||
+					 written + chunk_count >= hdr.max_entries))) {
 			rc = hmkpm_vma_flush_chunk(user_ptr, written, chunk, chunk_count);
 			if (rc != 0)
 				goto out_mm;
 			written += chunk_count;
+			chunk_count = 0;
 		}
 
-		if (!done && va < end_va && written < hdr.max_entries)
+		if (!done && va < end_va && (written + chunk_count) < hdr.max_entries)
 			hmkpm_cond_resched();
+	}
+
+	if (chunk_count > 0) {
+		rc = hmkpm_vma_flush_chunk(user_ptr, written, chunk, chunk_count);
+		if (rc != 0)
+			goto out_mm;
+		written += chunk_count;
 	}
 
 	{

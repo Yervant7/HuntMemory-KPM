@@ -14,6 +14,7 @@
 #define MAGIC_OFF		96
 
 static unsigned long fsnotify_addr = 0;
+static bool fsnotify_available = false;
 static bool fsnotify_hooked = false;
 static int fsnotify_inode_sb_off = SUPER_BLOCK_OFF;
 static int fsnotify_sb_magic_off = MAGIC_OFF;
@@ -21,23 +22,74 @@ static int fsnotify_cred_off = -1;
 static int fsnotify_uid_off = -1;
 
 /*
- * Writer-side spinlock serializing concurrent KPM_CTL0 and syscall control
- * mutations. The fsnotify hook path (before_fsnotify) never takes this lock
- * and reads mode / allowlist entries strictly via READ_ONCE + smp_rmb().
+ * Writer-side cooperative sleepable lock serializing concurrent KPM_CTL0,
+ * syscall control mutations, lazy hook installation, and KPM_EXIT cleanup.
+ * The fsnotify hook path (before_fsnotify) never takes this lock and reads
+ * mode / allowlist entries strictly via READ_ONCE + smp_rmb().
  */
-static volatile int fsnotify_ctl_lock = 0;
-static volatile uint8_t fsnotify_mode = HMKPM_FSNOTIFY_OFF;
-static volatile uint32_t fsnotify_caller_uids[HMKPM_FSNOTIFY_MAX_UIDS];
+static struct hmkpm_aligned_atomic fsnotify_ctl_lock;
+
+/*
+ * Read-mostly filter state isolated from write-heavy locks and counters.
+ * The 16-entry allowlist (64 bytes) fits on a single 64-byte cache line.
+ */
+static volatile uint8_t fsnotify_mode HMKPM_CACHELINE_ALIGN = HMKPM_FSNOTIFY_OFF;
+static volatile uint32_t fsnotify_uid_count = 0;
+static volatile uint32_t fsnotify_caller_uids[HMKPM_FSNOTIFY_MAX_UIDS]
+	__attribute__((aligned(64)));
+
+/* Per-CPU sharded in-flight counters to prevent cross-core cache-line bouncing */
+struct hmkpm_fsnotify_shard {
+	volatile int count;
+	uint8_t _pad[64U - sizeof(int)];
+} __attribute__((aligned(64)));
+
+static struct hmkpm_fsnotify_shard fsnotify_in_flight[HMKPM_IN_FLIGHT_SHARDS]
+	HMKPM_CACHELINE_ALIGN;
+
+static inline unsigned int hmkpm_fsnotify_enter_in_flight(void)
+{
+	unsigned int shard = hmkpm_cpu_shard();
+
+	hmkpm_atomic_add_return(&fsnotify_in_flight[shard].count, 1);
+	return shard;
+}
+
+static inline void hmkpm_fsnotify_leave_in_flight(unsigned int shard)
+{
+	hmkpm_atomic_add_return(&fsnotify_in_flight[shard].count, -1);
+}
+
+int hmkpm_fsnotify_in_flight_sum(void)
+{
+	int total = 0;
+	unsigned int i;
+
+	for (i = 0; i < HMKPM_IN_FLIGHT_SHARDS; i++)
+		total += hmkpm_atomic_read(&fsnotify_in_flight[i].count);
+	return total;
+}
 
 static inline void hmkpm_fsnotify_lock(void)
 {
-	while (hmkpm_atomic_cmpxchg(&fsnotify_ctl_lock, 0, 1) != 0)
-		hmkpm_cpu_relax();
+	unsigned int spins = 0;
+
+	while (hmkpm_atomic_cmpxchg(&fsnotify_ctl_lock.count, 0, 1) != 0) {
+		if (++spins < 64U) {
+			hmkpm_cpu_relax();
+		} else if (kf_schedule) {
+			kfunc(schedule)();
+			spins = 0;
+		} else {
+			hmkpm_cond_resched();
+			hmkpm_cpu_relax();
+		}
+	}
 }
 
 static inline void hmkpm_fsnotify_unlock(void)
 {
-	hmkpm_atomic_store_release(&fsnotify_ctl_lock, 0);
+	hmkpm_atomic_store_release(&fsnotify_ctl_lock.count, 0);
 }
 
 static void hmkpm_fsnotify_resolve_offsets(void)
@@ -168,6 +220,7 @@ static void before_fsnotify(hook_fargs7_t *args, void *udata)
 	struct inode *dir;
 	struct inode *inode;
 	uint8_t mode;
+	unsigned int shard;
 
 	(void)udata;
 
@@ -178,32 +231,36 @@ static void before_fsnotify(hook_fargs7_t *args, void *udata)
 	if (mode == HMKPM_FSNOTIFY_OFF)
 		return;
 
+	if (mode == HMKPM_FSNOTIFY_CALLER_UIDS && READ_ONCE(fsnotify_uid_count) == 0)
+		return;
+
 	dir   = (struct inode *)args->arg3;
 	inode = (struct inode *)args->arg5;
 	if (!inode && !dir)
 		return;
 
-	hmkpm_enter_in_flight();
+	shard = hmkpm_fsnotify_enter_in_flight();
 	if (unlikely(READ_ONCE(module_exiting)) || !READ_ONCE(hook_active))
 		goto out_leave;
 
+	mode = READ_ONCE(fsnotify_mode);
 	if (mode == HMKPM_FSNOTIFY_CALLER_UIDS) {
 		uint32_t cur_uid = HMKPM_FSNOTIFY_INVALID_UID;
-		bool match = false;
+		uint32_t match_acc = 0;
 		unsigned int i;
+
+		if (READ_ONCE(fsnotify_uid_count) == 0)
+			goto out_leave;
 
 		if (!hmkpm_fsnotify_current_uid(&cur_uid))
 			goto out_leave;
 
 		smp_rmb();
-		for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++) {
-			if (READ_ONCE(fsnotify_caller_uids[i]) == cur_uid) {
-				match = true;
-				break;
-			}
-		}
+		/* Constant-time branchless scan across the single 64-byte allowlist line */
+		for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++)
+			match_acc |= (uint32_t)(READ_ONCE(fsnotify_caller_uids[i]) == cur_uid);
 
-		if (!match)
+		if (!match_acc)
 			goto out_leave;
 	} else if (mode != HMKPM_FSNOTIFY_GLOBAL) {
 		goto out_leave;
@@ -216,14 +273,50 @@ static void before_fsnotify(hook_fargs7_t *args, void *udata)
 	}
 
 out_leave:
-	hmkpm_leave_in_flight();
+	hmkpm_fsnotify_leave_in_flight(shard);
 }
 
 /* Writer-locked allowlist and mode helpers (caller holds fsnotify_ctl_lock) */
+static long hmkpm_fsnotify_ensure_hooked_locked(void)
+{
+	hook_err_t err;
+
+	if (READ_ONCE(fsnotify_hooked))
+		return 0;
+
+	if (unlikely(READ_ONCE(module_exiting)))
+		return -EBUSY;
+
+	if (!READ_ONCE(fsnotify_available) || !fsnotify_addr)
+		return -EOPNOTSUPP;
+
+	err = hook_wrap7((void *)fsnotify_addr, before_fsnotify, 0, 0);
+	if (err) {
+		hmkpm_error("hook installation of fsnotify failed: %d\n", err);
+		return -EIO;
+	}
+
+	WRITE_ONCE(fsnotify_hooked, true);
+	smp_wmb();
+	hmkpm_info("fsnotify: hook attached on demand\n");
+	return 0;
+}
+
 static long hmkpm_fsnotify_set_mode_locked(uint32_t mode)
 {
-	if (mode == HMKPM_FSNOTIFY_OFF || mode == HMKPM_FSNOTIFY_GLOBAL) {
-		WRITE_ONCE(fsnotify_mode, (uint8_t)mode);
+	long rc;
+
+	if (mode == HMKPM_FSNOTIFY_OFF) {
+		WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_OFF);
+		smp_wmb();
+		return 0;
+	}
+
+	if (mode == HMKPM_FSNOTIFY_GLOBAL) {
+		rc = hmkpm_fsnotify_ensure_hooked_locked();
+		if (rc != 0)
+			return rc;
+		WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_GLOBAL);
 		smp_wmb();
 		return 0;
 	}
@@ -231,6 +324,9 @@ static long hmkpm_fsnotify_set_mode_locked(uint32_t mode)
 	if (mode == HMKPM_FSNOTIFY_CALLER_UIDS) {
 		if (!hmkpm_fsnotify_can_resolve_uid())
 			return -EOPNOTSUPP;
+		rc = hmkpm_fsnotify_ensure_hooked_locked();
+		if (rc != 0)
+			return rc;
 		WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_CALLER_UIDS);
 		smp_wmb();
 		return 0;
@@ -242,6 +338,7 @@ static long hmkpm_fsnotify_set_mode_locked(uint32_t mode)
 static long hmkpm_fsnotify_add_uid_locked(uint32_t uid, bool *already_present)
 {
 	int free_idx = -1;
+	uint32_t cur_count = READ_ONCE(fsnotify_uid_count);
 	unsigned int i;
 
 	if (already_present)
@@ -268,6 +365,8 @@ static long hmkpm_fsnotify_add_uid_locked(uint32_t uid, bool *already_present)
 	smp_wmb();
 	WRITE_ONCE(fsnotify_caller_uids[free_idx], uid);
 	smp_wmb();
+	WRITE_ONCE(fsnotify_uid_count, cur_count + 1U);
+	smp_wmb();
 	return 0;
 }
 
@@ -280,7 +379,12 @@ static long hmkpm_fsnotify_del_uid_locked(uint32_t uid)
 
 	for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++) {
 		if (READ_ONCE(fsnotify_caller_uids[i]) == uid) {
+			uint32_t cur_count = READ_ONCE(fsnotify_uid_count);
+
 			WRITE_ONCE(fsnotify_caller_uids[i], HMKPM_FSNOTIFY_INVALID_UID);
+			smp_wmb();
+			if (cur_count > 0)
+				WRITE_ONCE(fsnotify_uid_count, cur_count - 1U);
 			smp_wmb();
 			return 0;
 		}
@@ -293,6 +397,8 @@ static void hmkpm_fsnotify_clear_uids_locked(void)
 {
 	unsigned int i;
 
+	WRITE_ONCE(fsnotify_uid_count, 0);
+	smp_wmb();
 	for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++)
 		WRITE_ONCE(fsnotify_caller_uids[i], HMKPM_FSNOTIFY_INVALID_UID);
 	smp_wmb();
@@ -330,6 +436,8 @@ static long hmkpm_fsnotify_set_uids_locked(const uint32_t *in_uids, uint32_t in_
 		WRITE_ONCE(fsnotify_caller_uids[i], dedup[i]);
 	for (; i < HMKPM_FSNOTIFY_MAX_UIDS; i++)
 		WRITE_ONCE(fsnotify_caller_uids[i], HMKPM_FSNOTIFY_INVALID_UID);
+	smp_wmb();
+	WRITE_ONCE(fsnotify_uid_count, out_count);
 	smp_wmb();
 	return 0;
 }
@@ -409,6 +517,11 @@ static void hmkpm_fsnotify_format_status(char *out_buf, size_t out_cap)
 	hmkpm_sb_puts(&sb, "]\n");
 }
 
+bool hmkpm_fsnotify_is_available(void)
+{
+	return READ_ONCE(fsnotify_available);
+}
+
 bool hmkpm_fsnotify_is_hooked(void)
 {
 	return READ_ONCE(fsnotify_hooked);
@@ -434,15 +547,21 @@ long hmkpm_fsnotify_ctl(const char *subcmd, char *out_buf, size_t out_cap)
 
 	hmkpm_sb_init(&sb, out_buf, out_cap);
 
-	if (!READ_ONCE(fsnotify_hooked)) {
-		hmkpm_sb_puts(&sb, "fsnotify: hook not installed\n");
+	if (!READ_ONCE(fsnotify_available)) {
+		hmkpm_sb_puts(&sb, "fsnotify: unavailable on this kernel\n");
 		return -EOPNOTSUPP;
 	}
 
 	if (hmkpm_streq(cmd, "global")) {
+		long rc;
+
 		hmkpm_fsnotify_lock();
-		(void)hmkpm_fsnotify_set_mode_locked(HMKPM_FSNOTIFY_GLOBAL);
+		rc = hmkpm_fsnotify_set_mode_locked(HMKPM_FSNOTIFY_GLOBAL);
 		hmkpm_fsnotify_unlock();
+		if (rc != 0) {
+			hmkpm_sb_puts(&sb, "fsnotify: failed to attach hook\n");
+			return rc;
+		}
 		hmkpm_sb_puts(&sb, "fsnotify: mode=global\n");
 		return 0;
 	}
@@ -461,8 +580,12 @@ long hmkpm_fsnotify_ctl(const char *subcmd, char *out_buf, size_t out_cap)
 		hmkpm_fsnotify_lock();
 		rc = hmkpm_fsnotify_set_mode_locked(HMKPM_FSNOTIFY_CALLER_UIDS);
 		hmkpm_fsnotify_unlock();
-		if (rc != 0) {
+		if (rc == -EOPNOTSUPP) {
 			hmkpm_sb_puts(&sb, "fsnotify: cred/uid offsets unavailable\n");
+			return rc;
+		}
+		if (rc != 0) {
+			hmkpm_sb_puts(&sb, "fsnotify: failed to attach hook\n");
 			return rc;
 		}
 		hmkpm_sb_puts(&sb, "fsnotify: mode=uids\n");
@@ -563,7 +686,7 @@ void hmkpm_handle_fsnotify_ctl(hook_fargs3_t *args, void __user *user_ptr, uint6
 		goto out;
 	}
 
-	if (req.op != HMKPM_FSNOTIFY_OP_GET_STATUS && !READ_ONCE(fsnotify_hooked)) {
+	if (req.op != HMKPM_FSNOTIFY_OP_GET_STATUS && !READ_ONCE(fsnotify_available)) {
 		rc = -EOPNOTSUPP;
 		goto out;
 	}
@@ -609,14 +732,18 @@ out:
 
 void hmkpm_fsnotify_init(void)
 {
-	hook_err_t err;
 	unsigned int i;
 
-	hmkpm_atomic_store_release(&fsnotify_ctl_lock, 0);
+	hmkpm_atomic_store_release(&fsnotify_ctl_lock.count, 0);
+	for (i = 0; i < HMKPM_IN_FLIGHT_SHARDS; i++)
+		hmkpm_atomic_store_release(&fsnotify_in_flight[i].count, 0);
 	for (i = 0; i < HMKPM_FSNOTIFY_MAX_UIDS; i++)
 		WRITE_ONCE(fsnotify_caller_uids[i], HMKPM_FSNOTIFY_INVALID_UID);
+	WRITE_ONCE(fsnotify_uid_count, 0);
 	WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_OFF);
+	WRITE_ONCE(fsnotify_available, false);
 	WRITE_ONCE(fsnotify_hooked, false);
+	fsnotify_addr = 0;
 	fsnotify_cred_off = -1;
 	fsnotify_uid_off = -1;
 
@@ -626,27 +753,28 @@ void hmkpm_fsnotify_init(void)
 	hmkpm_fsnotify_resolve_offsets();
 	fsnotify_addr = hmkpm_lookup_symbol("fsnotify");
 	if (!fsnotify_addr) {
-		hmkpm_info("fsnotify_addr not found, skipping fsnotify hook\n");
+		hmkpm_info("fsnotify_addr not found, skipping fsnotify filter\n");
 		return;
 	}
 
-	err = hook_wrap7((void *)fsnotify_addr, before_fsnotify, 0, 0);
-	if (err) {
-		hmkpm_error("hook installation of fsnotify failed: %d\n", err);
-		WRITE_ONCE(fsnotify_hooked, false);
-	} else {
-		WRITE_ONCE(fsnotify_hooked, true);
-		smp_wmb();
-		hmkpm_info("fsnotify: hook installed (initial mode=off)\n");
-	}
+	/*
+	 * Lazy attach-once: defer hook_wrap7() until the first transition to
+	 * global or uids mode so off mode incurs zero VFS trampoline overhead.
+	 */
+	WRITE_ONCE(fsnotify_available, true);
+	smp_wmb();
+	hmkpm_info("fsnotify: ready (lazy attach, initial mode=off)\n");
 }
 
 void hmkpm_fsnotify_exit(void)
 {
+	hmkpm_fsnotify_lock();
 	WRITE_ONCE(fsnotify_mode, HMKPM_FSNOTIFY_OFF);
+	WRITE_ONCE(fsnotify_available, false);
 	smp_wmb();
 	if (READ_ONCE(fsnotify_hooked) && fsnotify_addr) {
 		hook_unwrap((void *)fsnotify_addr, before_fsnotify, 0);
 		WRITE_ONCE(fsnotify_hooked, false);
 	}
+	hmkpm_fsnotify_unlock();
 }

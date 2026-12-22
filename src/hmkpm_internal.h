@@ -47,24 +47,39 @@ struct rw_semaphore;
 #define min(a, b)			((a) < (b) ? (a) : (b))
 #endif
 
-/* Internal chunking & bounce buffer constants */
+/* Cache-line isolation & per-CPU shard constants */
+#define HMKPM_CACHELINE_SIZE		128U
+#define HMKPM_CACHELINE_ALIGN		__attribute__((aligned(HMKPM_CACHELINE_SIZE)))
+#define HMKPM_IN_FLIGHT_SHARDS		16U
+
+/* Internal chunking, lock-budget & bounce buffer constants */
 #define HMKPM_BOUNCE_SIZE		1024U
 #define HMKPM_BATCH_CHUNK_ENTRIES	32U
 #define HMKPM_BATCH_COALESCE_BUF_SIZE	512U
 #define HMKPM_BATCH_COALESCE_MAX_ENTRY	256U
 #define HMKPM_V2P_CHUNK_ENTRIES		64U
+#define HMKPM_V2P_LOCK_BUDGET		16U
 #define HMKPM_SCAN_MATCH_CHUNK		16U
 #define HMKPM_SCAN_BUF_SIZE		512U
+#define HMKPM_SCAN_MAX_SLICES_PER_LOCK	8U
 #define HMKPM_CHAIN_CHUNK_REQS		16U
 #define HMKPM_REFINE_CHUNK_BYTES	256U /* 32 VAs or 16 (va, value) pairs */
+#define HMKPM_REFINE_LOCK_BUDGET	16U
 #define HMKPM_ENUM_CHUNK_ENTRIES	32U
+#define HMKPM_ENUM_L3_BUDGET		64U
 #define HMKPM_VMA_CHUNK_ENTRIES		3U /* 3 * 288B = 864B stack staging buffer */
+
+/* Cache-line-padded atomic counter/lock (eliminates false sharing on both sides) */
+struct hmkpm_aligned_atomic {
+	volatile int count;
+	uint8_t _pad[HMKPM_CACHELINE_SIZE - sizeof(int)];
+} HMKPM_CACHELINE_ALIGN;
 
 /* Shared module runtime state (defined in src/main.c) */
 extern bool hook_active;
 extern bool module_exiting;
 extern int mmap_lock_sem_offset;
-extern volatile int hmkpm_in_flight;
+extern struct hmkpm_aligned_atomic hmkpm_in_flight;
 
 /* Dynamically resolved kernel functions & variables (defined in src/main.c) */
 extern unsigned long kfunc_def(__arch_copy_to_user)(void __user *to, const void *from, unsigned long n);
@@ -170,12 +185,32 @@ static inline void hmkpm_atomic_store_release(volatile int *v, int val)
 
 static inline void hmkpm_enter_in_flight(void)
 {
-	hmkpm_atomic_add_return(&hmkpm_in_flight, 1);
+	hmkpm_atomic_add_return(&hmkpm_in_flight.count, 1);
 }
 
 static inline void hmkpm_leave_in_flight(void)
 {
-	hmkpm_atomic_add_return(&hmkpm_in_flight, -1);
+	hmkpm_atomic_add_return(&hmkpm_in_flight.count, -1);
+}
+
+static inline unsigned int hmkpm_cpu_shard(void)
+{
+	uint64_t mpidr = 0;
+	uint64_t hash;
+
+	asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+	if (mpidr & (1ULL << 24)) {
+		/* MT=1 (DynamIQ): core ID in Aff1 [15:8], cluster in Aff2 [23:16] */
+		hash = ((mpidr >> 8) & 0xFFULL) ^
+		       (((mpidr >> 16) & 0xFFULL) << 3) ^
+		       (mpidr & 0xFFULL);
+	} else {
+		/* MT=0 (classic clusters): core ID in Aff0 [7:0], cluster in Aff1 [15:8] */
+		hash = (mpidr & 0xFFULL) ^
+		       (((mpidr >> 8) & 0xFFULL) << 2) ^
+		       (((mpidr >> 16) & 0xFFULL) << 3);
+	}
+	return (unsigned int)(hash & (HMKPM_IN_FLIGHT_SHARDS - 1U));
 }
 
 static inline void hmkpm_cpu_relax(void)
@@ -186,6 +221,21 @@ static inline void hmkpm_cpu_relax(void)
 static inline void hmkpm_memzero(void *dst, size_t n)
 {
 	volatile unsigned char *p = (volatile unsigned char *)dst;
+
+	while (n > 0 && (((uintptr_t)p & 7UL) != 0)) {
+		*p++ = 0;
+		n--;
+	}
+
+	if (n >= sizeof(uint64_t)) {
+		volatile uint64_t *w = (volatile uint64_t *)p;
+
+		while (n >= sizeof(uint64_t)) {
+			*w++ = 0;
+			n -= sizeof(uint64_t);
+		}
+		p = (volatile unsigned char *)w;
+	}
 
 	while (n--)
 		*p++ = 0;
@@ -504,7 +554,9 @@ void hmkpm_handle_scan_refine(hook_fargs3_t *args, void __user *user_ptr, uint64
 /* src/fsnotify_filter.c */
 void hmkpm_fsnotify_init(void);
 void hmkpm_fsnotify_exit(void);
+bool hmkpm_fsnotify_is_available(void);
 bool hmkpm_fsnotify_is_hooked(void);
+int hmkpm_fsnotify_in_flight_sum(void);
 uint8_t hmkpm_get_fsnotify_mode(void);
 long hmkpm_fsnotify_ctl(const char *subcmd, char *out_buf, size_t out_cap);
 void hmkpm_handle_fsnotify_ctl(hook_fargs3_t *args, void __user *user_ptr, uint64_t total_len);
@@ -518,6 +570,7 @@ struct hmkpm_pt_cache {
 	uint64_t va_base;
 	uint64_t span_mask;
 	uint64_t pa_base;
+	uint32_t flags;
 };
 
 static inline void hmkpm_pt_cache_init(struct hmkpm_pt_cache *cache)
@@ -526,16 +579,20 @@ static inline void hmkpm_pt_cache_init(struct hmkpm_pt_cache *cache)
 	cache->va_base = 0;
 	cache->span_mask = 0;
 	cache->pa_base = 0;
+	cache->flags = 0;
 }
 
-static inline bool hmkpm_pt_cache_translate(struct hmkpm_pt_cache *cache,
-					    uint64_t pgd, uint64_t va,
-					    uint64_t *out_pa)
+static inline bool hmkpm_pt_cache_translate_ex(struct hmkpm_pt_cache *cache,
+					       uint64_t pgd, uint64_t va,
+					       bool require_accessed,
+					       uint64_t *out_pa)
 {
 	struct pgt_walk_result walk;
 
 	va = pgt_untag_user_va(va);
 	if (cache->valid && (va & ~cache->span_mask) == cache->va_base) {
+		if (require_accessed && !(cache->flags & HMKPM_PAGE_FLAG_ACCESSED))
+			return false;
 		*out_pa = cache->pa_base | (va & cache->span_mask);
 		return true;
 	}
@@ -546,14 +603,27 @@ static inline bool hmkpm_pt_cache_translate(struct hmkpm_pt_cache *cache,
 	cache->span_mask = walk.span_size - 1;
 	cache->va_base = va & ~cache->span_mask;
 	cache->pa_base = walk.pa & ~cache->span_mask;
+	cache->flags = walk.flags;
 	cache->valid = true;
+
+	if (require_accessed && !(walk.flags & HMKPM_PAGE_FLAG_ACCESSED))
+		return false;
+
 	*out_pa = walk.pa;
 	return true;
 }
 
-static inline bool hmkpm_read_locked_cached(struct hmkpm_pt_cache *cache,
+static inline bool hmkpm_pt_cache_translate(struct hmkpm_pt_cache *cache,
 					    uint64_t pgd, uint64_t va,
-					    void *dst, size_t sz)
+					    uint64_t *out_pa)
+{
+	return hmkpm_pt_cache_translate_ex(cache, pgd, va, false, out_pa);
+}
+
+static inline bool hmkpm_read_locked_cached_ex(struct hmkpm_pt_cache *cache,
+					       uint64_t pgd, uint64_t va,
+					       void *dst, size_t sz,
+					       bool require_accessed)
 {
 	uint8_t *out = (uint8_t *)dst;
 	size_t done = 0;
@@ -571,7 +641,7 @@ static inline bool hmkpm_read_locked_cached(struct hmkpm_pt_cache *cache,
 		size_t chunk = min(sz - done, page_left);
 		uint64_t pa = 0;
 
-		if (!hmkpm_pt_cache_translate(cache, pgd, cur_va, &pa))
+		if (!hmkpm_pt_cache_translate_ex(cache, pgd, cur_va, require_accessed, &pa))
 			return false;
 
 		if (hmkpm_copy_from_kernel_nofault(out + done,
@@ -584,12 +654,20 @@ static inline bool hmkpm_read_locked_cached(struct hmkpm_pt_cache *cache,
 	return true;
 }
 
+static inline bool hmkpm_read_locked_cached(struct hmkpm_pt_cache *cache,
+					    uint64_t pgd, uint64_t va,
+					    void *dst, size_t sz)
+{
+	return hmkpm_read_locked_cached_ex(cache, pgd, va, dst, sz, false);
+}
+
 static inline uint64_t hmkpm_get_active_features(void)
 {
 	uint64_t feat = HMKPM_FEATURE_READ | HMKPM_FEATURE_READ_BATCH |
 			HMKPM_FEATURE_V2P_BATCH | HMKPM_FEATURE_SCAN_KERNEL |
 			HMKPM_FEATURE_READ_CHAIN | HMKPM_FEATURE_SCAN_REFINE |
-			HMKPM_FEATURE_ENUM_REGIONS | HMKPM_FEATURE_SCAN_EXT;
+			HMKPM_FEATURE_ENUM_REGIONS | HMKPM_FEATURE_SCAN_EXT |
+			HMKPM_FEATURE_AF_FILTER | HMKPM_FEATURE_IO_FLAGS;
 
 	if (!hmkpm_is_lockless()) {
 		feat |= (HMKPM_FEATURE_WRITE | HMKPM_FEATURE_WRITE_BATCH);
@@ -600,7 +678,7 @@ static inline uint64_t hmkpm_get_active_features(void)
 	if (hmkpm_vma_is_available())
 		feat |= HMKPM_FEATURE_ENUM_VMAS;
 
-	if (hmkpm_fsnotify_is_hooked())
+	if (hmkpm_fsnotify_is_available())
 		feat |= (HMKPM_FEATURE_FSNOTIFY_FILTER | HMKPM_FEATURE_FSNOTIFY_CTL);
 
 	return feat;
